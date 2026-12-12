@@ -29,13 +29,26 @@ cp server_config.h.example server_config.h
 Change server settings like ip addresses, data model size and object addresses in `server_config.h`.
 ```
 nano server_config.h
-make
 ```
+
+Build with CMake (3.18 or newer). The dependencies lib60870 and cJSON are downloaded automatically during the configure step:
+```
+cmake -S . -B build
+cmake --build build
+```
+The binary is `build/json-iec104-server`.
+
+To build without network access, point CMake to local copies of the dependencies:
+```
+cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_LIB60870=/path/to/lib60870 -DFETCHCONTENT_SOURCE_DIR_CJSON=/path/to/cJSON
+```
+
+To update a dependency, change the `URL` and `URL_HASH` in `CMakeLists.txt`.
 
 ## Usage
 There are some example flows in `nodered-flows`.
 
-If you like to test without Node-Red, simple starts the server with `./json-iec104-server`.
+If you like to test without Node-Red, simple starts the server with `./build/json-iec104-server`.
 
 To send a singel point information with CP56 timetag, use:
 ```
