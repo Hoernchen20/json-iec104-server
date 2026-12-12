@@ -32,6 +32,9 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
       - name: Smoke test (starts and exits on stdin EOF)
         run: |
           out=$(timeout 10 ./build/json-iec104-server < /dev/null)
@@ -54,6 +57,9 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
           cmake --build build --parallel
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
 
       - name: Shutdown tests
         run: |
