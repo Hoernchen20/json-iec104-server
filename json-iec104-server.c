@@ -5,6 +5,8 @@
 #include <signal.h>
 #include <time.h>
 #include <math.h>
+#include <errno.h>
+#include <stdatomic.h>
 #include <pthread.h>
 
 #include "iec60870_slave.h"
@@ -36,7 +38,7 @@ struct sM_ME_TD_1 {
 
 static CS101_AppLayerParameters appLayerParameters;
 struct sBinaryCounterReading M_IT_TB_1_data[NUMBERS_OF_M_IT_TB_1];
-bool running = true;
+static atomic_bool running = true;
 
 pthread_mutex_t M_IT_TB_1_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t M_SP_TB_1_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -132,7 +134,7 @@ static void *SendIntegratedTotalsPeriodic(void *arg)
     time_t rawtime;
     struct tm * timeinfo;
 
-    while(1) {
+    while (running) {
         time (&rawtime);
         timeinfo = localtime (&rawtime);
 
@@ -401,7 +403,10 @@ static void ConnectionEventHandler(void* parameter, IMasterConnection connection
 int main(int argc, char** argv)
 {
     /* Add Ctrl-C handler */
-    signal(SIGINT, sigint_handler);
+    /* no SA_RESTART: a blocking fgets() must return so the loop sees running == false */
+    struct sigaction sa = { .sa_handler = sigint_handler };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
 
     /* create a new slave/server instance with default connection parameters and
      * default message queue size */
@@ -441,6 +446,9 @@ int main(int argc, char** argv)
         M_DP_TB_1_data[i].value = IEC60870_DOUBLE_POINT_OFF;
     }
 
+    pthread_t IntegratedTotals_thread;
+    bool IntegratedTotals_thread_started = false;
+
     CS104_Slave_start(slave);
 
     if (CS104_Slave_isRunning(slave) == false) {
@@ -450,9 +458,8 @@ int main(int argc, char** argv)
         printf("{\"info\":\"server start successed\"}\n");
     }
 
-    pthread_t IntegratedTotals_thread;
     if (pthread_create(&IntegratedTotals_thread, NULL, SendIntegratedTotalsPeriodic, slave) == 0) {
-        pthread_detach(IntegratedTotals_thread);
+        IntegratedTotals_thread_started = true;
     } else {
         printf("{\"error\":\"integrated totals thread creating failed\"}\n");
     }
@@ -469,8 +476,17 @@ int main(int argc, char** argv)
         int qualifier = IEC60870_QUALITY_GOOD;
 
         if(fgets(input, 1000, stdin) == NULL) {
-            printf("{\"error\":\"get input string failed\"}\n");
-            continue;
+            if (feof(stdin)) {
+                printf("{\"info\":\"stdin closed, shutdown server\"}\n");
+                break;
+            }
+            if (errno == EINTR) {
+                /* interrupted by a signal; re-check running */
+                clearerr(stdin);
+                continue;
+            }
+            printf("{\"error\":\"get input string failed, shutdown server\"}\n");
+            break;
         }
 
         //parse input
@@ -593,7 +609,13 @@ int main(int argc, char** argv)
         status_json_parse = 0;
     }
 
+    running = false;
+
 exit_program:
+    /* wait for the thread before the slave it uses is destroyed */
+    if (IntegratedTotals_thread_started) {
+        pthread_join(IntegratedTotals_thread, NULL);
+    }
     CS104_Slave_stop(slave);
     /* destroy data structures */
 /*    for (int i = 0; i < NUMBERS_OF_M_IT_TB_1; i++) {
