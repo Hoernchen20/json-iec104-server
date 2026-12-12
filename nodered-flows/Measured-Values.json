@@ -1,0 +1,117 @@
+[
+    {
+        "id": "5c3e8a71.b2d4f6",
+        "type": "tab",
+        "label": "Messwerte",
+        "disabled": false,
+        "info": "Beispiel für Messwerte: M_ME_TF_1 (Gleitkomma) und M_ME_TE_1 (skaliert, -32768 .. 32767)"
+    },
+    {
+        "id": "6d1f9b82.c3e507",
+        "type": "inject",
+        "z": "5c3e8a71.b2d4f6",
+        "name": "10s",
+        "props": [
+            {
+                "p": "payload"
+            }
+        ],
+        "repeat": "10",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "",
+        "payload": "",
+        "payloadType": "str",
+        "x": 110,
+        "y": 40,
+        "wires": [
+            [
+                "7e20ac93.d4f618",
+                "9042ceb5.f6183a"
+            ]
+        ]
+    },
+    {
+        "id": "7e20ac93.d4f618",
+        "type": "random",
+        "z": "5c3e8a71.b2d4f6",
+        "name": "",
+        "low": "0",
+        "high": "1000",
+        "inte": "false",
+        "property": "payload",
+        "x": 280,
+        "y": 40,
+        "wires": [
+            [
+                "8f31bda4.e50729"
+            ]
+        ]
+    },
+    {
+        "id": "8f31bda4.e50729",
+        "type": "function",
+        "z": "5c3e8a71.b2d4f6",
+        "name": "MW TF 0",
+        "func": "var newMsg = { payload: {\n    \"type\": \"M_ME_TF_1\",\n    \"value\": Math.round(msg.payload * 100) / 100,\n    \"address\": 0,\n    \"qualifier\": \"IEC60870_QUALITY_GOOD\"}\n}\n\nnewMsg.topic = newMsg.payload.type + newMsg.payload.address;\n\nreturn newMsg;",
+        "outputs": 1,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "x": 480,
+        "y": 40,
+        "wires": [
+            [
+                "b264e0d7.183a5c"
+            ]
+        ]
+    },
+    {
+        "id": "9042ceb5.f6183a",
+        "type": "random",
+        "z": "5c3e8a71.b2d4f6",
+        "name": "",
+        "low": "-1000",
+        "high": "1000",
+        "inte": "true",
+        "property": "payload",
+        "x": 280,
+        "y": 80,
+        "wires": [
+            [
+                "a153dfc6.07294b"
+            ]
+        ]
+    },
+    {
+        "id": "a153dfc6.07294b",
+        "type": "function",
+        "z": "5c3e8a71.b2d4f6",
+        "name": "MW TE 0",
+        "func": "var newMsg = { payload: {\n    \"type\": \"M_ME_TE_1\",\n    \"value\": msg.payload,\n    \"address\": 0,\n    \"qualifier\": \"IEC60870_QUALITY_GOOD\"}\n}\n\nnewMsg.topic = newMsg.payload.type + newMsg.payload.address;\n\nreturn newMsg;",
+        "outputs": 1,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "x": 480,
+        "y": 80,
+        "wires": [
+            [
+                "b264e0d7.183a5c"
+            ]
+        ]
+    },
+    {
+        "id": "b264e0d7.183a5c",
+        "type": "link out",
+        "z": "5c3e8a71.b2d4f6",
+        "name": "Messwerte",
+        "links": [
+            "7ce67f1.66889"
+        ],
+        "x": 655,
+        "y": 60,
+        "wires": []
+    }
+]
