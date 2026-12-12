@@ -8,6 +8,11 @@
 
 #include "server_config.h"
 
+/* Older configurations use the name BASE_ADDRESS_M_IT_NA_1. */
+#if !defined(BASE_ADDRESS_M_IT_TB_1) && defined(BASE_ADDRESS_M_IT_NA_1)
+#define BASE_ADDRESS_M_IT_TB_1 BASE_ADDRESS_M_IT_NA_1
+#endif
+
 /*
  * Local copy of all monitoring direction values. It is needed to answer the
  * interrogation command and to send values only when they change.
