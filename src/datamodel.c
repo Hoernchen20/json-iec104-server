@@ -6,11 +6,15 @@
 static SinglePointData single_points[NUMBERS_OF_M_SP_TB_1];
 static DoublePointData double_points[NUMBERS_OF_M_DP_TB_1];
 static MeasuredValueData measured_values[NUMBERS_OF_M_ME_TD_1];
+static MeasuredValueData short_floats[NUMBERS_OF_M_ME_TF_1];
+static ScaledValueData scaled_values[NUMBERS_OF_M_ME_TE_1];
 static struct sBinaryCounterReading integrated_totals[NUMBERS_OF_M_IT_TB_1];
 
 static pthread_mutex_t single_points_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t double_points_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t measured_values_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t short_floats_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t scaled_values_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t integrated_totals_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static bool is_valid_index(int index, int count)
@@ -34,6 +38,14 @@ void datamodel_init(void)
     pthread_mutex_lock(&measured_values_mutex);
     memset(measured_values, 0, sizeof(measured_values));
     pthread_mutex_unlock(&measured_values_mutex);
+
+    pthread_mutex_lock(&short_floats_mutex);
+    memset(short_floats, 0, sizeof(short_floats));
+    pthread_mutex_unlock(&short_floats_mutex);
+
+    pthread_mutex_lock(&scaled_values_mutex);
+    memset(scaled_values, 0, sizeof(scaled_values));
+    pthread_mutex_unlock(&scaled_values_mutex);
 
     pthread_mutex_lock(&integrated_totals_mutex);
     for (int i = 0; i < NUMBERS_OF_M_IT_TB_1; i++) {
@@ -96,6 +108,42 @@ DatamodelResult datamodel_update_measured_value(int index, float value, QualityD
     return result;
 }
 
+DatamodelResult datamodel_update_short_float(int index, float value, QualityDescriptor quality)
+{
+    if (!is_valid_index(index, NUMBERS_OF_M_ME_TF_1)) {
+        return DATAMODEL_INVALID_INDEX;
+    }
+
+    DatamodelResult result = DATAMODEL_UNCHANGED;
+    pthread_mutex_lock(&short_floats_mutex);
+    if (short_floats[index].value != value || short_floats[index].quality != quality) {
+        short_floats[index].value = value;
+        short_floats[index].quality = quality;
+        result = DATAMODEL_CHANGED;
+    }
+    pthread_mutex_unlock(&short_floats_mutex);
+
+    return result;
+}
+
+DatamodelResult datamodel_update_scaled_value(int index, int16_t value, QualityDescriptor quality)
+{
+    if (!is_valid_index(index, NUMBERS_OF_M_ME_TE_1)) {
+        return DATAMODEL_INVALID_INDEX;
+    }
+
+    DatamodelResult result = DATAMODEL_UNCHANGED;
+    pthread_mutex_lock(&scaled_values_mutex);
+    if (scaled_values[index].value != value || scaled_values[index].quality != quality) {
+        scaled_values[index].value = value;
+        scaled_values[index].quality = quality;
+        result = DATAMODEL_CHANGED;
+    }
+    pthread_mutex_unlock(&scaled_values_mutex);
+
+    return result;
+}
+
 DatamodelResult datamodel_update_integrated_total(int index, int32_t value)
 {
     if (!is_valid_index(index, NUMBERS_OF_M_IT_TB_1)) {
@@ -132,6 +180,20 @@ void datamodel_get_measured_values(MeasuredValueData out[NUMBERS_OF_M_ME_TD_1])
     pthread_mutex_lock(&measured_values_mutex);
     memcpy(out, measured_values, sizeof(measured_values));
     pthread_mutex_unlock(&measured_values_mutex);
+}
+
+void datamodel_get_short_floats(MeasuredValueData out[NUMBERS_OF_M_ME_TF_1])
+{
+    pthread_mutex_lock(&short_floats_mutex);
+    memcpy(out, short_floats, sizeof(short_floats));
+    pthread_mutex_unlock(&short_floats_mutex);
+}
+
+void datamodel_get_scaled_values(ScaledValueData out[NUMBERS_OF_M_ME_TE_1])
+{
+    pthread_mutex_lock(&scaled_values_mutex);
+    memcpy(out, scaled_values, sizeof(scaled_values));
+    pthread_mutex_unlock(&scaled_values_mutex);
 }
 
 void datamodel_get_integrated_totals(struct sBinaryCounterReading out[NUMBERS_OF_M_IT_TB_1], int sequence_number)

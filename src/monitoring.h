@@ -25,6 +25,13 @@ DatamodelResult monitoring_store(const DataMessage *message);
  */
 CS101_ASDU monitoring_create_asdu(CS101_AppLayerParameters parameters, const DataMessage *message, CP56Time2a time);
 
+/*
+ * Convert a JSON number to a scaled value: rounded and limited to the int16
+ * range. A value outside the range additionally gets the overflow quality.
+ */
+int16_t monitoring_scaled_value(double value);
+QualityDescriptor monitoring_scaled_quality(double value, QualityDescriptor quality);
+
 /* Convert a JSON number to the value of a binary counter reading. */
 int32_t monitoring_counter_value(double value);
 

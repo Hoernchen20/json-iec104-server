@@ -15,6 +15,14 @@ IEC60870_5_TypeID getTypeIdFromString(const char * str)
         return M_ME_TD_1;
     }
 
+    if(strcmp(str, "M_ME_TF_1") == 0) {
+        return M_ME_TF_1;
+    }
+
+    if(strcmp(str, "M_ME_TE_1") == 0) {
+        return M_ME_TE_1;
+    }
+
     if(strcmp(str, "M_IT_TB_1") == 0) {
         return M_IT_TB_1;
     }
