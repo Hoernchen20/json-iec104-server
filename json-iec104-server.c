@@ -425,6 +425,7 @@ int main(int argc, char** argv)
     while (running) {
         /* reset per message; sentinels must never match a valid value */
         int type = -1;
+        bool is_command = false;
         double value = NAN;
         int address = -1;
         int qualifier = IEC60870_QUALITY_GOOD;
@@ -449,8 +450,14 @@ int main(int argc, char** argv)
             //parse type
             cJSON *type_json = cJSON_GetObjectItemCaseSensitive(json, "type");
             if (cJSON_IsString(type_json) && (type_json->valuestring != NULL)) {
-                type = getTypeIdFromString(type_json->valuestring);
-                status_json_parse++;
+                if (isCommandString(type_json->valuestring)) {
+                    is_command = true;
+                    status_json_parse++;
+                } else if ((type = getTypeIdFromString(type_json->valuestring)) != 0) {
+                    status_json_parse++;
+                } else {
+                    printf("{\"error\":\"unknown data type\"}\n");
+                }
             } else {
                 printf("{\"error\":\"invalid data type\"}\n");
             }
@@ -552,7 +559,7 @@ int main(int argc, char** argv)
                     break;
             }
         } else if(status_json_parse == 2) {
-            if(type == 0 && value == 0) {
+            if(is_command && value == 0) {
                 running = false;
                 printf("{\"info\":\"shutdown server\"}\n");
             }

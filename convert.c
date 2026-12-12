@@ -19,11 +19,12 @@ IEC60870_5_TypeID getTypeIdFromString(const char * str)
         return M_IT_TB_1;
     }
 
-    if(strcmp(str, "command") == 0) {
-        return 0;
-    }
-
     return 0;
+}
+
+bool isCommandString(const char * str)
+{
+    return strcmp(str, "command") == 0;
 }
 
 QualityDescriptor getQualityDescriptorFromString(const char * str)
