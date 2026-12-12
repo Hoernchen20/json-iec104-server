@@ -26,19 +26,24 @@
 
 #include <stdbool.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct sBufferFrame {
     FrameVFT virtualFunctionTable;
 
     uint8_t* buffer;
     int msgSize;
     int startSize;
+    int bufferCapacity;
     bool isUsed;
 };
 
 typedef struct sBufferFrame* BufferFrame;
 
 Frame
-BufferFrame_initialize(BufferFrame self, uint8_t* buffer, int startSize);
+BufferFrame_initialize(BufferFrame self, uint8_t* buffer, int startSize, int bufferCapacity);
 
 void
 BufferFrame_destroy(Frame super);
@@ -66,5 +71,9 @@ BufferFrame_isUsed(BufferFrame self);
 
 void
 BufferFrame_markAsUsed(BufferFrame self);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* SRC_IEC60870_T104_BUFFER_FRAME_H_ */
