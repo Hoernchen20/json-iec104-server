@@ -168,7 +168,7 @@ static void *SendIntegratedTotalsPeriodic(void *arg)
     return NULL;
 }
 
-static void sigint_handler(int signalId)
+static void shutdown_signal_handler(int signalId)
 {
     running = false;
 }
@@ -402,11 +402,12 @@ static void ConnectionEventHandler(void* parameter, IMasterConnection connection
 
 int main(int argc, char** argv)
 {
-    /* Add Ctrl-C handler */
-    /* no SA_RESTART: a blocking fgets() must return so the loop sees running == false */
-    struct sigaction sa = { .sa_handler = sigint_handler };
+    /* shut down cleanly on Ctrl-C and on SIGTERM (kill, systemd, Node-RED);
+     * no SA_RESTART: a blocking fgets() must return so the loop sees running == false */
+    struct sigaction sa = { .sa_handler = shutdown_signal_handler };
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     /* create a new slave/server instance with default connection parameters and
      * default message queue size */
