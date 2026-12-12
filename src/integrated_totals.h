@@ -26,7 +26,8 @@ void integrated_totals_join(IntegratedTotalsTask *task);
 /* True in the second of each minute in which the totals are sent. */
 bool integrated_totals_is_due(const struct tm *local_time);
 
-/* Pass all integrated totals (M_IT_NA_1) with the sequence number to sink. */
-void integrated_totals_send(CS101_AppLayerParameters parameters, int sequence_number, AsduSink sink, void *context);
+/* Pass all integrated totals (M_IT_TB_1) with the sequence number and time tag to sink. */
+void integrated_totals_send(CS101_AppLayerParameters parameters, int sequence_number, const CP56Time2a time,
+                            AsduSink sink, void *context);
 
 #endif /* INTEGRATED_TOTALS_H_ */

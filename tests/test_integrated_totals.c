@@ -28,21 +28,26 @@ static void test_send_all_counters(void)
     AsduRecorder recorder;
     recorder_init(&recorder);
 
-    integrated_totals_send(test_parameters(), 3, recorder_sink, &recorder);
+    struct sCP56Time2a time;
+    CP56Time2a_setFromMsTimestamp(&time, 1700000000000);
+
+    integrated_totals_send(test_parameters(), 3, &time, recorder_sink, &recorder);
 
     CHECK_INT_EQ(1, recorder.count);
     if (recorder.count == 1) {
         CS101_ASDU asdu = recorder.asdus[0];
-        CHECK_INT_EQ(M_IT_NA_1, CS101_ASDU_getTypeID(asdu));
+        CHECK_INT_EQ(M_IT_TB_1, CS101_ASDU_getTypeID(asdu));
         CHECK_INT_EQ(CS101_COT_SPONTANEOUS, CS101_ASDU_getCOT(asdu));
         CHECK_INT_EQ(ASDU, CS101_ASDU_getCA(asdu));
         CHECK_INT_EQ(NUMBERS_OF_M_IT_TB_1, CS101_ASDU_getNumberOfElements(asdu));
 
         int expected[] = { 123, 456 };
         for (int i = 0; i < NUMBERS_OF_M_IT_TB_1; i++) {
-            IntegratedTotals io = (IntegratedTotals) CS101_ASDU_getElement(asdu, i);
-            BinaryCounterReading bcr = IntegratedTotals_getBCR(io);
-            CHECK_INT_EQ(BASE_ADDRESS_M_IT_NA_1 + i, InformationObject_getObjectAddress((InformationObject) io));
+            IntegratedTotalsWithCP56Time2a io = (IntegratedTotalsWithCP56Time2a) CS101_ASDU_getElement(asdu, i);
+            BinaryCounterReading bcr = IntegratedTotals_getBCR((IntegratedTotals) io);
+            CP56Time2a timestamp = IntegratedTotalsWithCP56Time2a_getTimestamp(io);
+            CHECK_INT_EQ(BASE_ADDRESS_M_IT_TB_1 + i, InformationObject_getObjectAddress((InformationObject) io));
+            CHECK(CP56Time2a_toMsTimestamp(timestamp) == 1700000000000);
             CHECK_INT_EQ(expected[i], BinaryCounterReading_getValue(bcr));
             CHECK_INT_EQ(3, BinaryCounterReading_getSequenceNumber(bcr));
             InformationObject_destroy((InformationObject) io);
