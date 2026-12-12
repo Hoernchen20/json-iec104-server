@@ -10,6 +10,25 @@ int32_t monitoring_counter_value(double value)
     return (int32_t)((uint64_t)value % UINT32_MAX);
 }
 
+int16_t monitoring_scaled_value(double value)
+{
+    if (value >= INT16_MAX) {
+        return INT16_MAX;
+    }
+    if (value <= INT16_MIN) {
+        return INT16_MIN;
+    }
+    return (int16_t)(value >= 0 ? value + 0.5 : value - 0.5);
+}
+
+QualityDescriptor monitoring_scaled_quality(double value, QualityDescriptor quality)
+{
+    if (value > INT16_MAX || value < INT16_MIN) {
+        return quality | IEC60870_QUALITY_OVERFLOW;
+    }
+    return quality;
+}
+
 DatamodelResult monitoring_store(const DataMessage *message)
 {
     DatamodelResult result;
@@ -23,6 +42,13 @@ DatamodelResult monitoring_store(const DataMessage *message)
         break;
     case M_ME_TD_1:
         result = datamodel_update_measured_value(message->address, (float)message->value, message->quality);
+        break;
+    case M_ME_TF_1:
+        result = datamodel_update_short_float(message->address, (float)message->value, message->quality);
+        break;
+    case M_ME_TE_1:
+        result = datamodel_update_scaled_value(message->address, monitoring_scaled_value(message->value),
+                                               monitoring_scaled_quality(message->value, message->quality));
         break;
     case M_IT_TB_1:
         result = datamodel_update_integrated_total(message->address, monitoring_counter_value(message->value));
@@ -50,6 +76,13 @@ static InformationObject create_information_object(const DataMessage *message, C
     case M_ME_TD_1:
         return (InformationObject) MeasuredValueNormalizedWithCP56Time2a_create(
             NULL, BASE_ADDRESS_M_ME_TD_1 + message->address, (float)message->value, message->quality, time);
+    case M_ME_TF_1:
+        return (InformationObject) MeasuredValueShortWithCP56Time2a_create(
+            NULL, BASE_ADDRESS_M_ME_TF_1 + message->address, (float)message->value, message->quality, time);
+    case M_ME_TE_1:
+        return (InformationObject) MeasuredValueScaledWithCP56Time2a_create(
+            NULL, BASE_ADDRESS_M_ME_TE_1 + message->address, monitoring_scaled_value(message->value),
+            monitoring_scaled_quality(message->value, message->quality), time);
     default:
         return NULL;
     }

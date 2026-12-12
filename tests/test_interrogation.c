@@ -22,6 +22,8 @@ static void test_station_interrogation(void)
     datamodel_update_single_point(1, true, IEC60870_QUALITY_GOOD);
     datamodel_update_double_point(4, IEC60870_DOUBLE_POINT_ON, IEC60870_QUALITY_BLOCKED);
     datamodel_update_measured_value(NUMBERS_OF_M_ME_TD_1 - 1, 0.75f, IEC60870_QUALITY_GOOD);
+    datamodel_update_short_float(2, 1234.5f, IEC60870_QUALITY_INVALID);
+    datamodel_update_scaled_value(NUMBERS_OF_M_ME_TE_1 - 1, -300, IEC60870_QUALITY_GOOD);
 
     FakeConnection fake;
     IMasterConnection connection = fake_connection_init(&fake);
@@ -31,15 +33,15 @@ static void test_station_interrogation(void)
     CHECK(interrogation_handler(NULL, connection, request, QOI_STATION_INTERROGATION));
     CHECK_STR_EQ("{\"info\":\"received interrogation for group 20\"}\n", capture_end());
 
-    /* ACT_CON, single points, double points, 2x measured values, ACT_TERM */
-    CHECK_INT_EQ(6, fake.sent.count);
-    if (fake.sent.count == 6) {
+    /* ACT_CON, single points, double points, 2x measured values, short floats, scaled values, ACT_TERM */
+    CHECK_INT_EQ(8, fake.sent.count);
+    if (fake.sent.count == 8) {
         CS101_ASDU *sent = fake.sent.asdus;
 
         CHECK_INT_EQ(CS101_COT_ACTIVATION_CON, CS101_ASDU_getCOT(sent[0]));
         CHECK(!CS101_ASDU_isNegative(sent[0]));
 
-        for (int i = 1; i <= 4; i++) {
+        for (int i = 1; i <= 6; i++) {
             CHECK_INT_EQ(CS101_COT_INTERROGATED_BY_STATION, CS101_ASDU_getCOT(sent[i]));
         }
 
@@ -69,7 +71,23 @@ static void test_station_interrogation(void)
         CHECK_DOUBLE_NEAR(0.75, MeasuredValueNormalized_getValue(me), 1e-4);
         InformationObject_destroy((InformationObject) me);
 
-        CHECK_INT_EQ(CS101_COT_ACTIVATION_TERMINATION, CS101_ASDU_getCOT(sent[5]));
+        CHECK_INT_EQ(M_ME_NC_1, CS101_ASDU_getTypeID(sent[5]));
+        CHECK_INT_EQ(NUMBERS_OF_M_ME_TF_1, CS101_ASDU_getNumberOfElements(sent[5]));
+        MeasuredValueShort mf = (MeasuredValueShort) CS101_ASDU_getElement(sent[5], 2);
+        CHECK_INT_EQ(BASE_ADDRESS_M_ME_TF_1 + 2, InformationObject_getObjectAddress((InformationObject) mf));
+        CHECK_DOUBLE_NEAR(1234.5, MeasuredValueShort_getValue(mf), 0.0);
+        CHECK_INT_EQ(IEC60870_QUALITY_INVALID, MeasuredValueShort_getQuality(mf));
+        InformationObject_destroy((InformationObject) mf);
+
+        CHECK_INT_EQ(M_ME_NB_1, CS101_ASDU_getTypeID(sent[6]));
+        CHECK_INT_EQ(NUMBERS_OF_M_ME_TE_1, CS101_ASDU_getNumberOfElements(sent[6]));
+        MeasuredValueScaled ms = (MeasuredValueScaled) CS101_ASDU_getElement(sent[6], NUMBERS_OF_M_ME_TE_1 - 1);
+        CHECK_INT_EQ(BASE_ADDRESS_M_ME_TE_1 + NUMBERS_OF_M_ME_TE_1 - 1,
+                     InformationObject_getObjectAddress((InformationObject) ms));
+        CHECK_INT_EQ(-300, MeasuredValueScaled_getValue(ms));
+        InformationObject_destroy((InformationObject) ms);
+
+        CHECK_INT_EQ(CS101_COT_ACTIVATION_TERMINATION, CS101_ASDU_getCOT(sent[7]));
     }
 
     CS101_ASDU_destroy(request);
