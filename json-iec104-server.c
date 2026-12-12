@@ -537,7 +537,7 @@ int main(int argc, char** argv)
                     break;
                 }
                 case M_DP_TB_1: {
-                    if(0 <= address && address < NUMBERS_OF_M_ME_TD_1) {
+                    if(0 <= address && address < NUMBERS_OF_M_DP_TB_1) {
                         if (update_m_dp_tb_1_data(address, (DoublePointValue)value, qualifier) == true && IsClientConnected(slave) == true) {
                             CS101_ASDU newAsdu = CS101_ASDU_create(
                                 appLayerParameters, false, CS101_COT_SPONTANEOUS, ASDU, ASDU, false, false);
