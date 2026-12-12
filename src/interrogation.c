@@ -63,6 +63,38 @@ static void send_measured_values(IMasterConnection connection)
     asdu_batch_end(&batch);
 }
 
+static void send_short_floats(IMasterConnection connection)
+{
+    MeasuredValueData data[NUMBERS_OF_M_ME_TF_1];
+    datamodel_get_short_floats(data);
+
+    AsduBatch batch;
+    begin_response(&batch, connection);
+    MeasuredValueShort io = MeasuredValueShort_create(NULL, 0, 0.0f, 0);
+    for (int i = 0; i < NUMBERS_OF_M_ME_TF_1; i++) {
+        MeasuredValueShort_create(io, BASE_ADDRESS_M_ME_TF_1 + i, data[i].value, data[i].quality);
+        asdu_batch_add(&batch, (InformationObject) io);
+    }
+    InformationObject_destroy((InformationObject) io);
+    asdu_batch_end(&batch);
+}
+
+static void send_scaled_values(IMasterConnection connection)
+{
+    ScaledValueData data[NUMBERS_OF_M_ME_TE_1];
+    datamodel_get_scaled_values(data);
+
+    AsduBatch batch;
+    begin_response(&batch, connection);
+    MeasuredValueScaled io = MeasuredValueScaled_create(NULL, 0, 0, 0);
+    for (int i = 0; i < NUMBERS_OF_M_ME_TE_1; i++) {
+        MeasuredValueScaled_create(io, BASE_ADDRESS_M_ME_TE_1 + i, data[i].value, data[i].quality);
+        asdu_batch_add(&batch, (InformationObject) io);
+    }
+    InformationObject_destroy((InformationObject) io);
+    asdu_batch_end(&batch);
+}
+
 bool interrogation_handler(void *parameter, IMasterConnection connection, CS101_ASDU asdu, uint8_t qoi)
 {
     output_info("received interrogation for group %i", qoi);
@@ -76,6 +108,8 @@ bool interrogation_handler(void *parameter, IMasterConnection connection, CS101_
     send_single_points(connection);
     send_double_points(connection);
     send_measured_values(connection);
+    send_short_floats(connection);
+    send_scaled_values(connection);
     IMasterConnection_sendACT_TERM(connection, asdu);
 
     return true;
