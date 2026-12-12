@@ -7,6 +7,8 @@ static void test_type_id_of_supported_types(void)
     CHECK_INT_EQ(M_SP_TB_1, getTypeIdFromString("M_SP_TB_1"));
     CHECK_INT_EQ(M_DP_TB_1, getTypeIdFromString("M_DP_TB_1"));
     CHECK_INT_EQ(M_ME_TD_1, getTypeIdFromString("M_ME_TD_1"));
+    CHECK_INT_EQ(M_ME_TF_1, getTypeIdFromString("M_ME_TF_1"));
+    CHECK_INT_EQ(M_ME_TE_1, getTypeIdFromString("M_ME_TE_1"));
     CHECK_INT_EQ(M_IT_TB_1, getTypeIdFromString("M_IT_TB_1"));
 }
 

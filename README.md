@@ -6,6 +6,8 @@ Supported ASDU types in monitoring direction:
 * M_SP_TB_1 (Single-point information with time tag CP56Time2a)
 * M_DP_TB_1 (Double-point information with time tag CP56Time2a)
 * M_ME_TD_1 (Measured value, normalized value with time tag CP56Time2a)
+* M_ME_TE_1 (Measured value, scaled value with time tag CP56Time2a)
+* M_ME_TF_1 (Measured value, short floating point value with time tag CP56Time2a)
 * M_IT_TB_1 (Integrated totals with time tag CP56Time2a)
 
 Supported ASDU types in control direction:
@@ -16,6 +18,7 @@ Supported ASDU types in control direction:
 * C_IC_NA_1 (Interrogation command group 20)
 
 The server holds a local copy of all ASDUs in monitirong direction, to answer the interrogation command.
+The interrogation answer uses the types without time tag (M_SP_NA_1, M_DP_NA_1, M_ME_NA_1, M_ME_NB_1, M_ME_NC_1).
 The integrated totals are send every minute and not in the interrogation command.
 All ASDUs in monitoring direction are only send, if the value has changed.
 
@@ -88,6 +91,17 @@ To send a normalizied measurment value with CP56 timetag and invalid bit set, us
 ```
 {"type":"M_ME_TD_1", "value":0.12345, "address":0, "qualifier":"IEC60870_QUALITY_INVALID"}
 ```
+
+To send a short floating point measurment value with CP56 timetag, use:
+```
+{"type":"M_ME_TF_1", "value":1234.5, "address":0, "qualifier":"IEC60870_QUALITY_GOOD"}
+```
+
+To send a scaled measurment value with CP56 timetag, use:
+```
+{"type":"M_ME_TE_1", "value":-300, "address":0, "qualifier":"IEC60870_QUALITY_GOOD"}
+```
+Scaled values are rounded to an integer. Values outside -32768 .. 32767 are limited to this range and get the overflow bit set.
 
 Messages receive from the scada system has the same style.
 
