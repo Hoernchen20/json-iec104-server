@@ -42,7 +42,7 @@
 #error Datamodel of M_ME_TD_1 out of range
 #endif
 
-#if (BASE_ADDRESS_M_IT_NA_1 + NUMBERS_OF_M_IT_NA_1) > IEC_ADDRESS_MAX
+#if (BASE_ADDRESS_M_IT_NA_1 + NUMBERS_OF_M_IT_TB_1) > IEC_ADDRESS_MAX
 #error Datamodel of M_IT_NA_1 out of range
 #endif
 

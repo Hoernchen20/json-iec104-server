@@ -4,6 +4,9 @@
 #include <string.h>
 #include <signal.h>
 #include <time.h>
+#include <math.h>
+#include <errno.h>
+#include <stdatomic.h>
 #include <pthread.h>
 
 #include "iec60870_slave.h"
@@ -12,7 +15,7 @@
 #include "hal_thread.h"
 #include "hal_time.h"
 
-#include "cJSON/cJSON.h"
+#include "cJSON.h"
 
 #include "server_config.h"
 
@@ -35,7 +38,7 @@ struct sM_ME_TD_1 {
 
 static CS101_AppLayerParameters appLayerParameters;
 struct sBinaryCounterReading M_IT_TB_1_data[NUMBERS_OF_M_IT_TB_1];
-bool running = true;
+static atomic_bool running = true;
 
 pthread_mutex_t M_IT_TB_1_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t M_SP_TB_1_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -131,7 +134,7 @@ static void *SendIntegratedTotalsPeriodic(void *arg)
     time_t rawtime;
     struct tm * timeinfo;
 
-    while(1) {
+    while (running) {
         time (&rawtime);
         timeinfo = localtime (&rawtime);
 
@@ -165,7 +168,7 @@ static void *SendIntegratedTotalsPeriodic(void *arg)
     return NULL;
 }
 
-static void sigint_handler(int signalId)
+static void shutdown_signal_handler(int signalId)
 {
     running = false;
 }
@@ -293,7 +296,7 @@ static bool asduHandler(void* parameter, IMasterConnection connection, CS101_ASD
             int object_address = InformationObject_getObjectAddress(io);
             switch (CS101_ASDU_getTypeID(asdu)){
                 case C_SC_NA_1: {
-                    if (object_address >= BASE_ADDRESS_C_SC_NA_1 && object_address <= BASE_ADDRESS_C_SC_NA_1 + NUMBERS_OF_C_SC_NA_1 ) {
+                    if (object_address >= BASE_ADDRESS_C_SC_NA_1 && object_address < BASE_ADDRESS_C_SC_NA_1 + NUMBERS_OF_C_SC_NA_1) {
                         CS101_ASDU_setCOT(asdu, CS101_COT_ACTIVATION_CON);
                         IMasterConnection_sendASDU(connection, asdu);
                         SingleCommand sc = (SingleCommand) io;
@@ -310,7 +313,7 @@ static bool asduHandler(void* parameter, IMasterConnection connection, CS101_ASD
                     break;
                 }
                 case C_DC_NA_1: {
-                    if (object_address >= BASE_ADDRESS_C_DC_NA_1 && object_address <= BASE_ADDRESS_C_DC_NA_1 + NUMBERS_OF_C_DC_NA_1 ) {
+                    if (object_address >= BASE_ADDRESS_C_DC_NA_1 && object_address < BASE_ADDRESS_C_DC_NA_1 + NUMBERS_OF_C_DC_NA_1) {
                         CS101_ASDU_setCOT(asdu, CS101_COT_ACTIVATION_CON);
                         IMasterConnection_sendASDU(connection, asdu);
                         DoubleCommand dc = (DoubleCommand) io;
@@ -327,7 +330,7 @@ static bool asduHandler(void* parameter, IMasterConnection connection, CS101_ASD
                     break;
                 }
                 case C_SE_NA_1: {
-                    if (object_address >= BASE_ADDRESS_C_SE_NA_1 && object_address <= BASE_ADDRESS_C_SE_NA_1 + NUMBERS_OF_C_SE_NA_1 ) {
+                    if (object_address >= BASE_ADDRESS_C_SE_NA_1 && object_address < BASE_ADDRESS_C_SE_NA_1 + NUMBERS_OF_C_SE_NA_1) {
                         CS101_ASDU_setCOT(asdu, CS101_COT_ACTIVATION_CON);
                         IMasterConnection_sendASDU(connection, asdu);
                         SetpointCommandNormalized sp = (SetpointCommandNormalized) io;
@@ -399,8 +402,12 @@ static void ConnectionEventHandler(void* parameter, IMasterConnection connection
 
 int main(int argc, char** argv)
 {
-    /* Add Ctrl-C handler */
-    signal(SIGINT, sigint_handler);
+    /* shut down cleanly on Ctrl-C and on SIGTERM (kill, systemd, Node-RED);
+     * no SA_RESTART: a blocking fgets() must return so the loop sees running == false */
+    struct sigaction sa = { .sa_handler = shutdown_signal_handler };
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     /* create a new slave/server instance with default connection parameters and
      * default message queue size */
@@ -440,6 +447,9 @@ int main(int argc, char** argv)
         M_DP_TB_1_data[i].value = IEC60870_DOUBLE_POINT_OFF;
     }
 
+    pthread_t IntegratedTotals_thread;
+    bool IntegratedTotals_thread_started = false;
+
     CS104_Slave_start(slave);
 
     if (CS104_Slave_isRunning(slave) == false) {
@@ -449,9 +459,8 @@ int main(int argc, char** argv)
         printf("{\"info\":\"server start successed\"}\n");
     }
 
-    pthread_t IntegratedTotals_thread;
     if (pthread_create(&IntegratedTotals_thread, NULL, SendIntegratedTotalsPeriodic, slave) == 0) {
-        pthread_detach(IntegratedTotals_thread);
+        IntegratedTotals_thread_started = true;
     } else {
         printf("{\"error\":\"integrated totals thread creating failed\"}\n");
     }
@@ -459,15 +468,26 @@ int main(int argc, char** argv)
     char input[1000];
     setvbuf(stdout, NULL, _IOLBF, 1024);
     int status_json_parse = 0;
-    TypeID type;
-    double value;
-    int address;
-    int qualifier;
 
     while (running) {
+        /* reset per message; sentinels must never match a valid value */
+        int type = -1;
+        double value = NAN;
+        int address = -1;
+        int qualifier = IEC60870_QUALITY_GOOD;
+
         if(fgets(input, 1000, stdin) == NULL) {
-            printf("{\"error\":\"get input string failed\"}\n");
-            continue;
+            if (feof(stdin)) {
+                printf("{\"info\":\"stdin closed, shutdown server\"}\n");
+                break;
+            }
+            if (errno == EINTR) {
+                /* interrupted by a signal; re-check running */
+                clearerr(stdin);
+                continue;
+            }
+            printf("{\"error\":\"get input string failed, shutdown server\"}\n");
+            break;
         }
 
         //parse input
@@ -534,7 +554,7 @@ int main(int argc, char** argv)
                     break;
                 }
                 case M_DP_TB_1: {
-                    if(0 <= address && address < NUMBERS_OF_M_ME_TD_1) {
+                    if(0 <= address && address < NUMBERS_OF_M_DP_TB_1) {
                         if (update_m_dp_tb_1_data(address, (DoublePointValue)value, qualifier) == true && IsClientConnected(slave) == true) {
                             CS101_ASDU newAsdu = CS101_ASDU_create(
                                 appLayerParameters, false, CS101_COT_SPONTANEOUS, ASDU, ASDU, false, false);
@@ -590,7 +610,13 @@ int main(int argc, char** argv)
         status_json_parse = 0;
     }
 
+    running = false;
+
 exit_program:
+    /* wait for the thread before the slave it uses is destroyed */
+    if (IntegratedTotals_thread_started) {
+        pthread_join(IntegratedTotals_thread, NULL);
+    }
     CS104_Slave_stop(slave);
     /* destroy data structures */
 /*    for (int i = 0; i < NUMBERS_OF_M_IT_TB_1; i++) {

@@ -1,0 +1,84 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.compiler }} ${{ matrix.build_type }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        build_type: [Debug, Release]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create test config
+        # bind to localhost so the server can start on the runner
+        run: sed 's/"10.0.0.10"/"127.0.0.1"/' server_config.h.example > server_config.h
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_C_COMPILER=${{ matrix.compiler }}
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Smoke test (starts and exits on stdin EOF)
+        run: |
+          out=$(timeout 10 ./build/json-iec104-server < /dev/null)
+          echo "$out"
+          grep -q '"server start successed"' <<< "$out"
+          grep -q '"stdin closed, shutdown server"' <<< "$out"
+
+  sanitizers:
+    name: AddressSanitizer + UBSan shutdown tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create test config
+        run: sed 's/"10.0.0.10"/"127.0.0.1"/' server_config.h.example > server_config.h
+
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          cmake --build build --parallel
+
+      - name: Shutdown tests
+        run: |
+          set +e  # collect all results instead of stopping at the first failure
+          B=./build/json-iec104-server
+          MSG='{"type":"M_SP_TB_1","value":1,"address":0,"qualifier":"IEC60870_QUALITY_GOOD"}'
+          fail=0
+
+          check() { # <name> <exit code>
+            if [ "$2" -eq 0 ]; then echo "PASS: $1"; else echo "FAIL: $1 (exit $2)"; fail=1; fi
+          }
+
+          timeout 10 $B < /dev/null; check "stdin EOF" $?
+
+          echo "$MSG" | timeout 10 $B; check "message then stdin EOF" "${PIPESTATUS[1]}"
+
+          timeout 10 $B < <(echo '{"type":"command","value":0}'; sleep 5); check "shutdown command" $?
+
+          for sig in INT TERM; do
+            timeout 10 $B < <(sleep 8) &
+            pid=$!
+            sleep 1
+            pkill -$sig -x json-iec104-ser
+            wait $pid; check "SIG$sig" $?
+          done
+
+          if pgrep -x json-iec104-ser; then echo "FAIL: leftover server process"; fail=1; fi
+          exit $fail
