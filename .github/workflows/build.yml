@@ -72,6 +72,12 @@ jobs:
 
           timeout 10 $B < <(echo '{"type":"command","value":0}'; sleep 5); check "shutdown command" $?
 
+          # an unknown type must not be treated as the shutdown command
+          out=$(timeout 10 $B < <(echo '{"type":"typo","value":0}'; sleep 1)); rc=$?
+          echo "$out"
+          if grep -q '"shutdown server"' <<< "$out" || ! grep -q '"unknown data type"' <<< "$out"; then rc=1; fi
+          check "unknown type is not a command" $rc
+
           for sig in INT TERM; do
             timeout 10 $B < <(sleep 8) &
             pid=$!
