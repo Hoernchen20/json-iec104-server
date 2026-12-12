@@ -1,5 +1,5 @@
 /*
- *  Copyright 2016-2022 Michael Zillgith
+ *  Copyright 2016-2025 Michael Zillgith
  *
  *  This file is part of lib60870-C
  *
@@ -27,30 +27,34 @@
 #include "cs104_connection.h"
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
 
 #include "cs104_frame.h"
-#include "hal_thread.h"
 #include "hal_socket.h"
-#include "tls_socket.h"
+#include "hal_thread.h"
 #include "hal_time.h"
 #include "lib_memory.h"
+#include "linked_list.h"
+#include "tls_socket.h"
 
 #include "apl_types_internal.h"
+#include "cs101_asdu_internal.h"
 #include "information_objects_internal.h"
 #include "lib60870_internal.h"
-#include "cs101_asdu_internal.h"
+
+#ifdef SEC_AUTH_60870_5_7
+#include "sec_endpoint_int.h"
+#endif
 
 struct sCS104_APCIParameters defaultAPCIParameters = {
-		/* .k = */ 12,
-		/* .w = */ 8,
-		/* .t0 = */ 10,
-		/* .t1 = */ 15,
-		/* .t2 = */ 10,
-		/* .t3 = */ 20
-};
+    /* .k = */ 12,
+    /* .w = */ 8,
+    /* .t0 = */ 10,
+    /* .t1 = */ 15,
+    /* .t2 = */ 10,
+    /* .t3 = */ 20};
 
 static struct sCS101_AppLayerParameters defaultAppLayerParameters = {
     /* .sizeOfTypeId =  */ 1,
@@ -59,14 +63,14 @@ static struct sCS101_AppLayerParameters defaultAppLayerParameters = {
     /* .originatorAddress = */ 0,
     /* .sizeOfCA = */ 2,
     /* .sizeOfIOA = */ 3,
-    /* .maxSizeOfASDU = */ 249
-};
+    /* .maxSizeOfASDU = */ 249};
 
 #ifndef HOST_NAME_MAX
 #define HOST_NAME_MAX 64
 #endif
 
-typedef enum {
+typedef enum
+{
     STATE_IDLE = 0,
     STATE_INACTIVE = 1,
     STATE_ACTIVE = 2,
@@ -74,12 +78,14 @@ typedef enum {
     STATE_WAITING_FOR_STOPDT_CON = 4
 } CS104_ConState;
 
-typedef struct {
+typedef struct
+{
     uint64_t sentTime; /* required for T1 timeout */
     int seqNo;
 } SentASDU;
 
-struct sCS104_Connection {
+struct sCS104_Connection
+{
     char hostname[HOST_NAME_MAX + 1];
     int tcpPort;
 
@@ -100,11 +106,6 @@ struct sCS104_Connection {
     int oldestSentASDU;  /* index of oldest entry in k-buffer */
     int newestSentASDU;  /* index of newest entry in k-buffer */
 
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore sentASDUsLock;
-    Semaphore socketWriteLock;
-#endif
-
 #if (CONFIG_USE_THREADS == 1)
     Thread connectionHandlingThread;
 #endif
@@ -119,7 +120,7 @@ struct sCS104_Connection {
     uint64_t lastConfirmationTime;
 
     uint64_t nextT3Timeout;
-    int outstandingTestFCConMessages;
+    int outstandingTestFRConMessages;
 
     uint64_t uMessageTimeout;
 
@@ -147,22 +148,47 @@ struct sCS104_Connection {
 
     IEC60870_RawMessageHandler rawMessageHandler;
     void* rawMessageHandlerParameter;
+
+    struct sIPeerConnection peerConnection;
+
+    LinkedList plugins; /* list of CS101_MasterPlugin references */
+
+#ifdef SEC_AUTH_60870_5_7
+    SecureEndpoint secureEndpoint;
+#endif
+
+    bool isThreadlessMode; /* true when started via CS104_Connection_startThreadless */
 };
 
+/* Forward prototypes for internal static functions referenced by threadless API before their definitions */
+static int
+receiveMessage(CS104_Connection self);
 
-static uint8_t STARTDT_ACT_MSG[] = { 0x68, 0x04, 0x07, 0x00, 0x00, 0x00 };
+static void
+confirmOutstandingMessages(CS104_Connection self);
+
+static bool
+checkMessage(CS104_Connection self, uint8_t* buffer, int msgSize);
+
+static bool
+handleTimeouts(CS104_Connection self);
+
+static bool
+isClose(CS104_Connection self);
+
+static uint8_t STARTDT_ACT_MSG[] = {0x68, 0x04, 0x07, 0x00, 0x00, 0x00};
 #define STARTDT_ACT_MSG_SIZE 6
 
-static uint8_t TESTFR_ACT_MSG[] = { 0x68, 0x04, 0x43, 0x00, 0x00, 0x00 };
+static uint8_t TESTFR_ACT_MSG[] = {0x68, 0x04, 0x43, 0x00, 0x00, 0x00};
 #define TESTFR_ACT_MSG_SIZE 6
 
-static uint8_t TESTFR_CON_MSG[] = { 0x68, 0x04, 0x83, 0x00, 0x00, 0x00 };
+static uint8_t TESTFR_CON_MSG[] = {0x68, 0x04, 0x83, 0x00, 0x00, 0x00};
 #define TESTFR_CON_MSG_SIZE 6
 
-static uint8_t STOPDT_ACT_MSG[] = { 0x68, 0x04, 0x13, 0x00, 0x00, 0x00 };
+static uint8_t STOPDT_ACT_MSG[] = {0x68, 0x04, 0x13, 0x00, 0x00, 0x00};
 #define STOPDT_ACT_MSG_SIZE 6
 
-static uint8_t STARTDT_CON_MSG[] = { 0x68, 0x04, 0x0b, 0x00, 0x00, 0x00 };
+static uint8_t STARTDT_CON_MSG[] = {0x68, 0x04, 0x0b, 0x00, 0x00, 0x00};
 #define STARTDT_CON_MSG_SIZE 6
 
 static int
@@ -170,6 +196,9 @@ writeToSocket(CS104_Connection self, uint8_t* buf, int size)
 {
     if (self->rawMessageHandler)
         self->rawMessageHandler(self->rawMessageHandlerParameter, buf, size, true);
+
+    if (self->socket == NULL || self->conState == STATE_IDLE)
+        return 0;
 
 #if (CONFIG_CS104_SUPPORT_TLS == 1)
     if (self->tlsSocket)
@@ -193,39 +222,20 @@ prepareSMessage(uint8_t* msg)
 static void
 sendSMessage(CS104_Connection self)
 {
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->socketWriteLock);
-#endif
     uint8_t* msg = self->sMessage;
 
-    msg [4] = (uint8_t) ((self->receiveCount % 128) * 2);
-    msg [5] = (uint8_t) (self->receiveCount / 128);
+    msg[4] = (uint8_t)((self->receiveCount % 128) * 2);
+    msg[5] = (uint8_t)(self->receiveCount / 128);
 
     writeToSocket(self, msg, 6);
-
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_post(self->socketWriteLock);
-#endif
 }
 
 static int
 sendIMessage(CS104_Connection self, Frame frame)
 {
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->conStateLock);
-#endif
-
-    T104Frame_prepareToSend((T104Frame) frame, self->sendCount, self->receiveCount);
-
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->socketWriteLock);
-#endif
+    T104Frame_prepareToSend((T104Frame)frame, self->sendCount, self->receiveCount);
 
     writeToSocket(self, T104Frame_getBuffer(frame), T104Frame_getMsgSize(frame));
-
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_post(self->socketWriteLock);
-#endif
 
     self->sendCount = (self->sendCount + 1) % 32768;
 
@@ -234,20 +244,199 @@ sendIMessage(CS104_Connection self, Frame frame)
 
     int sendCount = self->sendCount;
 
+    return sendCount;
+}
+
+static bool
+_IPeerConnection_isReady(IPeerConnection self)
+{
+    CS104_Connection con = (CS104_Connection)self->object;
+
+    if (con->conState != STATE_ACTIVE)
+        return false;
+
+    // TODO: Implement this function
+    //  check if send buffer is full
+    return true;
+}
+
+static bool
+isSentBufferFull(CS104_Connection self)
+{
+    if (self->oldestSentASDU == -1)
+        return false;
+
+    int newIndex = (self->newestSentASDU + 1) % self->maxSentASDUs;
+
+    if (newIndex == self->oldestSentASDU)
+        return true;
+    else
+        return false;
+}
+
+static void
+sendIMessageAndUpdateSentASDUs(CS104_Connection self, Frame frame)
+{
+    int currentIndex = 0;
+
+    if (self->oldestSentASDU == -1)
+    {
+        self->oldestSentASDU = 0;
+        self->newestSentASDU = 0;
+    }
+    else
+    {
+        currentIndex = (self->newestSentASDU + 1) % self->maxSentASDUs;
+    }
+
+    self->sentASDUs[currentIndex].seqNo = sendIMessage(self, frame);
+    self->sentASDUs[currentIndex].sentTime = Hal_getTimeInMs();
+
+    self->newestSentASDU = currentIndex;
+}
+
+static bool
+isRunning(CS104_Connection self)
+{
+    bool isRunning;
+
+#if (CONFIG_USE_SEMAPHORES == 1)
+    Semaphore_wait(self->conStateLock);
+#endif /* (CONFIG_USE_SEMAPHORES == 1) */
+
+    isRunning = self->running;
+
 #if (CONFIG_USE_SEMAPHORES == 1)
     Semaphore_post(self->conStateLock);
+#endif /* (CONFIG_USE_SEMAPHORES == 1) */
+
+    return isRunning;
+}
+
+bool
+CS104_Connection_isConnected(CS104_Connection self)
+{
+    return isRunning(self);
+}
+
+static bool
+sendASDUInternal(CS104_Connection self, Frame frame)
+{
+    bool retVal = false;
+
+    if (isRunning(self))
+    {
+#if (CONFIG_USE_SEMAPHORES == 1)
+        Semaphore_wait(self->conStateLock);
 #endif
 
-    return sendCount;
+        if (isSentBufferFull(self) == false)
+        {
+            sendIMessageAndUpdateSentASDUs(self, frame);
+            retVal = true;
+        }
+
+#if (CONFIG_USE_SEMAPHORES == 1)
+        Semaphore_post(self->conStateLock);
+#endif
+    }
+
+    Frame_destroy(frame);
+
+    return retVal;
+}
+
+static bool
+sendASDUInternalNoLock(CS104_Connection self, Frame frame)
+{
+    bool retVal = false;
+
+    if (self->running)
+    {
+        if (isSentBufferFull(self) == false)
+        {
+            sendIMessageAndUpdateSentASDUs(self, frame);
+            retVal = true;
+        }
+    }
+
+    Frame_destroy(frame);
+
+    return retVal;
+}
+
+static bool
+_IPeerConnection_sendASDU(IPeerConnection self, CS101_ASDU asdu)
+{
+    CS104_Connection con = (CS104_Connection)self->object;
+
+    struct sT104Frame _frame;
+
+    Frame frame = (Frame)T104Frame_createEx(&_frame);
+
+    CS101_ASDU_encode(asdu, frame);
+
+    bool result = sendASDUInternalNoLock(con, frame);
+
+    return result;
+}
+
+static void
+_IPeerConnection_close(IPeerConnection self)
+{
+    CS104_Connection con = (CS104_Connection)self->object;
+
+    // CS104_Connection_close(con); // -> can this cause a deadlock?
+    //  instead use
+    con->close = true;
+}
+
+static CS101_AppLayerParameters
+_IPeerConnection_getApplicationLayerParameters(IPeerConnection self)
+{
+    CS104_Connection con = (CS104_Connection)self->object;
+
+    return &(con->alParameters);
+}
+
+static int
+_IPeerConnection_getPeerAddress(IPeerConnection self, char* addrBuf, int addrBufSize)
+{
+    CS104_Connection con = (CS104_Connection)self->object;
+
+    if (con->socket == NULL)
+    {
+        return 0;
+    }
+
+    char buf[54];
+
+    char* addrStr = Socket_getPeerAddressStatic(con->socket, buf);
+
+    if (addrStr == NULL)
+        return 0;
+
+    int len = (int)strnlen(buf, sizeof(buf));
+
+    if (len < addrBufSize)
+    {
+        memcpy(addrBuf, buf, len);
+        addrBuf[len] = 0;
+        return len;
+    }
+    else
+        return 0;
 }
 
 static CS104_Connection
 createConnection(const char* hostname, int tcpPort)
 {
-    CS104_Connection self = (CS104_Connection) GLOBAL_CALLOC(1, sizeof(struct sCS104_Connection));
+    CS104_Connection self = (CS104_Connection)GLOBAL_CALLOC(1, sizeof(struct sCS104_Connection));
 
-    if (self != NULL) {
+    if (self)
+    {
         strncpy(self->hostname, hostname, HOST_NAME_MAX);
+        self->hostname[HOST_NAME_MAX] = 0;
         self->tcpPort = tcpPort;
         self->parameters = defaultAPCIParameters;
         self->alParameters = defaultAppLayerParameters;
@@ -264,9 +453,16 @@ createConnection(const char* hostname, int tcpPort)
         self->rawMessageHandler = NULL;
         self->rawMessageHandlerParameter = NULL;
 
+        self->peerConnection.object = self;
+        self->peerConnection.sendACT_CON = NULL;
+        self->peerConnection.sendACT_TERM = NULL;
+        self->peerConnection.isReady = _IPeerConnection_isReady;
+        self->peerConnection.sendASDU = _IPeerConnection_sendASDU;
+        self->peerConnection.close = _IPeerConnection_close;
+        self->peerConnection.getPeerAddress = _IPeerConnection_getPeerAddress;
+        self->peerConnection.getApplicationLayerParameters = _IPeerConnection_getApplicationLayerParameters;
+
 #if (CONFIG_USE_SEMAPHORES == 1)
-        self->sentASDUsLock = Semaphore_create(1);
-        self->socketWriteLock = Semaphore_create(1);
         self->conStateLock = Semaphore_create(1);
 #endif
 
@@ -282,6 +478,7 @@ createConnection(const char* hostname, int tcpPort)
         self->sentASDUs = NULL;
 
         self->conState = STATE_IDLE;
+        self->isThreadlessMode = false;
 
         prepareSMessage(self->sMessage);
     }
@@ -307,7 +504,8 @@ CS104_Connection_createSecure(const char* hostname, int tcpPort, TLSConfiguratio
 
     CS104_Connection self = createConnection(hostname, tcpPort);
 
-    if (self != NULL) {
+    if (self != NULL)
+    {
         self->tlsConfig = tlsConfig;
         TLSConfiguration_setClientMode(tlsConfig);
     }
@@ -317,8 +515,95 @@ CS104_Connection_createSecure(const char* hostname, int tcpPort, TLSConfiguratio
 #endif /* (CONFIG_CS104_SUPPORT_TLS == 1) */
 
 static void
-resetT3Timeout(CS104_Connection self) {
-    self->nextT3Timeout = Hal_getTimeInMs() + (self->parameters.t3 * 1000);
+CS104_Connection_forwardASDU(CS101_MasterPlugin callingPlugin, void* ctx, CS101_ASDU asdu)
+{
+    CS104_Connection self = (CS104_Connection)ctx;
+
+    if (self->conState != STATE_ACTIVE)
+    {
+        printf("CS104_Connection: ignore forwarded ASDU, connection not active\n");
+        return;
+    }
+
+    /* call other plugins first */
+    if (self->plugins)
+    {
+        LinkedList pluginElem = LinkedList_getNext(self->plugins);
+
+        while (pluginElem)
+        {
+            CS101_MasterPlugin plugin = (CS101_MasterPlugin)LinkedList_getData(pluginElem);
+
+            if (plugin->handleAsdu)
+            {
+                CS101_MasterPlugin_Result result = plugin->handleAsdu(plugin->parameter, NULL, asdu);
+
+                if (result == CS101_MASTER_PLUGIN_RESULT_HANDLED)
+                {
+                    return;
+                }
+                else if (result == CS101_MASTER_PLUGIN_RESULT_INVALID_ASDU)
+                {
+                    DEBUG_PRINT("Invalid message");
+                    return;
+                }
+            }
+
+            pluginElem = LinkedList_getNext(pluginElem);
+        }
+    }
+
+    if (self->receivedHandler)
+        self->receivedHandler(self->receivedHandlerParameter, -1, asdu);
+}
+
+void
+CS104_Connection_addPlugin(CS104_Connection self, CS101_MasterPlugin plugin)
+{
+    if (self->plugins == NULL)
+        self->plugins = LinkedList_create();
+
+    if (self->plugins)
+    {
+        if (plugin->setForwardAsduFunction)
+            plugin->setForwardAsduFunction(plugin->parameter,
+                                           (CS101_MasterPluginForwardAsduFunc)CS104_Connection_forwardASDU, self);
+
+        LinkedList_add(self->plugins, plugin);
+    }
+}
+
+#ifdef SEC_AUTH_60870_5_7
+void
+CS104_Connection_setSecureEndpoint(CS104_Connection self, SecureEndpoint secureEndpoint)
+{
+    self->secureEndpoint = secureEndpoint;
+
+    SecureEndpoint_addForwardASDUFunctionForMaster(secureEndpoint, CS104_Connection_forwardASDU, self);
+}
+#endif /* SEC_AUTH_60870_5_7 */
+
+static void
+invokeConnectionHandler(CS104_Connection self, CS104_ConnectionEvent event)
+{
+#ifdef SEC_AUTH_60870_5_7
+    /* call events for security endpoint */
+
+    if (self->secureEndpoint)
+    {
+        SecureEndpoint_handleCS104ConnectionEvent(self->secureEndpoint, &(self->peerConnection), (int)event);
+    }
+
+#endif /* SEC_AUTH_60870_5_7 */
+
+    if (self->connectionHandler)
+        self->connectionHandler(self->connectionHandlerParameter, self, event);
+}
+
+static void
+resetT3Timeout(CS104_Connection self)
+{
+    self->nextT3Timeout = Hal_getMonotonicTimeInMs() + (self->parameters.t3 * 1000);
 }
 
 static void
@@ -345,12 +630,13 @@ resetConnection(CS104_Connection self)
     self->oldestSentASDU = -1;
     self->newestSentASDU = -1;
 
-    if (self->sentASDUs == NULL) {
+    if (self->sentASDUs == NULL)
+    {
         self->maxSentASDUs = self->parameters.k;
-        self->sentASDUs = (SentASDU*) GLOBAL_MALLOC(sizeof(SentASDU) * self->maxSentASDUs);
+        self->sentASDUs = (SentASDU*)GLOBAL_MALLOC(sizeof(SentASDU) * self->maxSentASDUs);
     }
 
-    self->outstandingTestFCConMessages = 0;
+    self->outstandingTestFRConMessages = 0;
     self->uMessageTimeout = 0;
 
     self->conState = STATE_IDLE;
@@ -365,28 +651,28 @@ resetConnection(CS104_Connection self)
 static bool
 checkSequenceNumber(CS104_Connection self, int seqNo)
 {
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->sentASDUsLock);
-#endif
-
     /* check if received sequence number is valid */
 
     bool seqNoIsValid = false;
     bool counterOverflowDetected = false;
     int oldestValidSeqNo = -1;
 
-    if (self->oldestSentASDU == -1) { /* if k-Buffer is empty */
+    if (self->oldestSentASDU == -1)
+    { /* if k-Buffer is empty */
         if (seqNo == self->sendCount)
             seqNoIsValid = true;
     }
-    else {
+    else
+    {
         /* Two cases are required to reflect sequence number overflow */
-        if (self->sentASDUs[self->oldestSentASDU].seqNo <= self->sentASDUs[self->newestSentASDU].seqNo) {
+        if (self->sentASDUs[self->oldestSentASDU].seqNo <= self->sentASDUs[self->newestSentASDU].seqNo)
+        {
             if ((seqNo >= self->sentASDUs[self->oldestSentASDU].seqNo) &&
                 (seqNo <= self->sentASDUs[self->newestSentASDU].seqNo))
                 seqNoIsValid = true;
         }
-        else {
+        else
+        {
             if ((seqNo >= self->sentASDUs[self->oldestSentASDU].seqNo) ||
                 (seqNo <= self->sentASDUs[self->newestSentASDU].seqNo))
                 seqNoIsValid = true;
@@ -404,22 +690,23 @@ checkSequenceNumber(CS104_Connection self, int seqNo)
             seqNoIsValid = true;
     }
 
-    if (seqNoIsValid) {
-
-        if (self->oldestSentASDU != -1) {
-
-            do {
-                if (counterOverflowDetected == false) {
-                    if (seqNo < self->sentASDUs [self->oldestSentASDU].seqNo)
+    if (seqNoIsValid)
+    {
+        if (self->oldestSentASDU != -1)
+        {
+            do
+            {
+                if (counterOverflowDetected == false)
+                {
+                    if (seqNo < self->sentASDUs[self->oldestSentASDU].seqNo)
                         break;
                 }
 
                 if (seqNo == oldestValidSeqNo)
                     break;
 
-
-
-                if (self->sentASDUs [self->oldestSentASDU].seqNo == seqNo) {
+                if (self->sentASDUs[self->oldestSentASDU].seqNo == seqNo)
+                {
                     /* we arrived at the seq# that has been confirmed */
 
                     if (self->oldestSentASDU == self->newestSentASDU)
@@ -434,41 +721,23 @@ checkSequenceNumber(CS104_Connection self, int seqNo)
 
                 int checkIndex = (self->newestSentASDU + 1) % self->maxSentASDUs;
 
-                if (self->oldestSentASDU == checkIndex) {
+                if (self->oldestSentASDU == checkIndex)
+                {
                     self->oldestSentASDU = -1;
                     break;
                 }
 
             } while (true);
-
         }
     }
 
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_post(self->sentASDUsLock);
-#endif
-
     return seqNoIsValid;
-}
-
-
-static bool
-isSentBufferFull(CS104_Connection self)
-{
-    if (self->oldestSentASDU == -1)
-        return false;
-
-    int newIndex = (self->newestSentASDU + 1) % self->maxSentASDUs;
-
-    if (newIndex == self->oldestSentASDU)
-        return true;
-    else
-        return false;
 }
 
 void
 CS104_Connection_close(CS104_Connection self)
 {
+    /* if threadless mode we simply set close flag and let CS104_Connection_run handle resource cleanup */
 #if (CONFIG_USE_SEMAPHORES == 1)
     Semaphore_wait(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
@@ -493,33 +762,264 @@ CS104_Connection_destroy(CS104_Connection self)
 {
     CS104_Connection_close(self);
 
+#ifdef SEC_AUTH_60870_5_7
+    if (self->secureEndpoint)
+        SecureEndpoint_removeForwardASDUFunction(self->secureEndpoint, self);
+#endif /* SEC_AUTH_60870_5_7 */
+
     if (self->sentASDUs != NULL)
         GLOBAL_FREEMEM(self->sentASDUs);
 
 #if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_destroy(self->sentASDUsLock);
-    Semaphore_destroy(self->socketWriteLock);
     Semaphore_destroy(self->conStateLock);
 #endif
 
-    if (self->localIpAddress) {
+    if (self->localIpAddress)
+    {
         GLOBAL_FREEMEM(self->localIpAddress);
         self->localIpAddress = NULL;
+    }
+
+    if (self->plugins)
+    {
+        LinkedList_destroyStatic(self->plugins);
+        self->plugins = NULL;
     }
 
     GLOBAL_FREEMEM(self);
 }
 
+bool
+CS104_Connection_isThreadless(CS104_Connection self)
+{
+    return self->isThreadlessMode;
+}
+
+/* Internal helper to perform socket connect similar to threaded path */
+static bool
+_CS104_Connection_establishSocket(CS104_Connection self)
+{
+    resetConnection(self);
+
+    self->socket = TcpSocket_create();
+    if (self->socket == NULL)
+        return false;
+
+    Socket_setConnectTimeout(self->socket, self->connectTimeoutInMs);
+
+    if (self->localIpAddress)
+        Socket_bind(self->socket, self->localIpAddress, self->localTcpPort);
+
+    if (!Socket_connect(self->socket, self->hostname, self->tcpPort))
+        return false;
+
+#if (CONFIG_USE_SEMAPHORES == 1)
+    Semaphore_wait(self->conStateLock);
+#endif
+
+#if (CONFIG_CS104_SUPPORT_TLS == 1)
+    if (self->tlsConfig != NULL)
+    {
+        self->tlsSocket = TLSSocket_create(self->socket, self->tlsConfig, false);
+        if (self->tlsSocket)
+            self->running = true;
+        else
+            self->failure = true;
+    }
+    else
+        self->running = true;
+#else
+    self->running = true;
+#endif
+
+    self->conState = STATE_INACTIVE;
+
+#if (CONFIG_USE_SEMAPHORES == 1)
+    Semaphore_post(self->conStateLock);
+#endif
+
+    invokeConnectionHandler(self, CS104_CONNECTION_OPENED);
+    return (self->failure == false) && (self->running == true);
+}
+
+bool
+CS104_Connection_startThreadless(CS104_Connection self)
+{
+#if (CONFIG_USE_THREADS == 1)
+    if (self->connectionHandlingThread) /* safety: don't allow both modes */
+        return false;
+#endif
+
+    if (_CS104_Connection_establishSocket(self) == false)
+    {
+        /* cleanup if socket connect failed */
+        if (self->socket)
+        {
+            Socket_destroy(self->socket);
+            self->socket = NULL;
+        }
+        return false;
+    }
+
+    self->isThreadlessMode = true;
+    return true;
+}
+
+void
+CS104_Connection_stopThreadless(CS104_Connection self)
+{
+    if (self->isThreadlessMode == false)
+        return;
+
+#if (CONFIG_USE_SEMAPHORES == 1)
+    Semaphore_wait(self->conStateLock);
+#endif
+    /* Confirm outstanding messages before closing */
+    if (self->unconfirmedReceivedIMessages > 0)
+        confirmOutstandingMessages(self);
+
+    self->conState = STATE_IDLE;
+    self->running = false;
+    self->close = true;
+#if (CONFIG_USE_SEMAPHORES == 1)
+    Semaphore_post(self->conStateLock);
+#endif
+
+#if (CONFIG_CS104_SUPPORT_TLS == 1)
+    if (self->tlsSocket)
+    {
+        TLSSocket_close(self->tlsSocket);
+        self->tlsSocket = NULL;
+    }
+#endif
+    if (self->socket)
+    {
+        Socket_destroy(self->socket);
+        self->socket = NULL;
+    }
+
+    self->isThreadlessMode = false;
+    invokeConnectionHandler(self, CS104_CONNECTION_CLOSED);
+}
+
+bool
+CS104_Connection_run(CS104_Connection self, int timeoutMs)
+{
+    if (!self->isThreadlessMode || !self->running || self->socket == NULL)
+        return false;
+
+    bool continueLoop = true;
+
+    HandleSet handleSet = Handleset_new();
+    Handleset_reset(handleSet);
+    Handleset_addSocket(handleSet, self->socket);
+
+    int waitTime = (timeoutMs > 0) ? timeoutMs : 0;
+    if (Handleset_waitReady(handleSet, waitTime))
+    {
+        int bytesRec = receiveMessage(self);
+        if (bytesRec == -1)
+        {
+#if (CONFIG_USE_SEMAPHORES == 1)
+            Semaphore_wait(self->conStateLock);
+#endif
+            self->failure = true;
+#if (CONFIG_USE_SEMAPHORES == 1)
+            Semaphore_post(self->conStateLock);
+#endif
+            continueLoop = false;
+        }
+        else if (bytesRec > 0)
+        {
+            if (self->rawMessageHandler)
+                self->rawMessageHandler(self->rawMessageHandlerParameter, self->recvBuffer, bytesRec, false);
+
+#if (CONFIG_USE_SEMAPHORES == 1)
+            Semaphore_wait(self->conStateLock);
+#endif
+            CS104_ConState oldState = self->conState;
+            if (checkMessage(self, self->recvBuffer, bytesRec) == false)
+            {
+                self->failure = true;
+                continueLoop = false;
+            }
+            CS104_ConState newState = self->conState;
+#if (CONFIG_USE_SEMAPHORES == 1)
+            Semaphore_post(self->conStateLock);
+#endif
+            if (newState != oldState)
+            {
+                if (newState == STATE_ACTIVE)
+                    invokeConnectionHandler(self, CS104_CONNECTION_STARTDT_CON_RECEIVED);
+                else if (newState == STATE_INACTIVE)
+                    invokeConnectionHandler(self, CS104_CONNECTION_STOPDT_CON_RECEIVED);
+            }
+        }
+    }
+
+    /* confirmations */
+#if (CONFIG_USE_SEMAPHORES == 1)
+    Semaphore_wait(self->conStateLock);
+#endif
+    if ((self->unconfirmedReceivedIMessages >= self->parameters.w) ||
+        ((self->conState == STATE_WAITING_FOR_STOPDT_CON) && (self->unconfirmedReceivedIMessages > 0)))
+    {
+        confirmOutstandingMessages(self);
+    }
+#if (CONFIG_USE_SEMAPHORES == 1)
+    Semaphore_post(self->conStateLock);
+#endif
+
+    if (handleTimeouts(self) == false)
+        continueLoop = false;
+
+    if (isClose(self))
+        continueLoop = false;
+
+#ifdef SEC_AUTH_60870_5_7
+    if (self->secureEndpoint && self->conState == STATE_ACTIVE)
+    {
+        if (SecureEndpoint_runTask(self->secureEndpoint, &(self->peerConnection)) == false)
+            continueLoop = false;
+    }
+#endif
+
+    if (self->plugins)
+    {
+        LinkedList pluginElem = LinkedList_getNext(self->plugins);
+        while (pluginElem)
+        {
+            CS101_MasterPlugin plugin = (CS101_MasterPlugin)LinkedList_getData(pluginElem);
+            if (plugin->runTask)
+                plugin->runTask(plugin->parameter, &(self->peerConnection));
+            pluginElem = LinkedList_getNext(pluginElem);
+        }
+    }
+
+    Handleset_destroy(handleSet);
+
+    if (continueLoop == false)
+    {
+        /* perform cleanup similar to threaded path */
+        CS104_Connection_stopThreadless(self); /* will invoke CLOSED event */
+    }
+
+    return continueLoop;
+}
+
 void
 CS104_Connection_setLocalAddress(CS104_Connection self, const char* localIpAddress, int localPort)
 {
-    if (self) {
-        if (self->localIpAddress) {
+    if (self)
+    {
+        if (self->localIpAddress)
+        {
             GLOBAL_FREEMEM(self->localIpAddress);
             self->localIpAddress = NULL;
         }
 
-        if (localIpAddress) {
+        if (localIpAddress)
+        {
             self->localIpAddress = strdup(localIpAddress);
             self->localTcpPort = localPort;
         }
@@ -544,6 +1044,12 @@ CS101_AppLayerParameters
 CS104_Connection_getAppLayerParameters(CS104_Connection self)
 {
     return &(self->alParameters);
+}
+
+void
+CS104_Connection_setOriginatorAddress(CS104_Connection self, uint8_t originatorAddress)
+{
+    self->alParameters.originatorAddress = originatorAddress;
 }
 
 void
@@ -586,7 +1092,8 @@ receiveMessage(CS104_Connection self)
     int bufPos = self->recvBufPos;
 
     /* read start byte */
-    if (bufPos == 0) {
+    if (bufPos == 0)
+    {
         int readFirst = readFromSocket(self, buffer, 1);
 
         if (readFirst < 1)
@@ -599,15 +1106,17 @@ receiveMessage(CS104_Connection self)
     }
 
     /* read length byte */
-    if (bufPos == 1)  {
-
+    if (bufPos == 1)
+    {
         int readCnt = readFromSocket(self, buffer + 1, 1);
 
-        if (readCnt < 0) {
+        if (readCnt < 0)
+        {
             self->recvBufPos = 0;
             return -1;
         }
-        else if (readCnt == 0) {
+        else if (readCnt == 0)
+        {
             self->recvBufPos = 1;
             return 0;
         }
@@ -616,22 +1125,26 @@ receiveMessage(CS104_Connection self)
     }
 
     /* read remaining frame */
-    if (bufPos > 1) {
+    if (bufPos > 1)
+    {
         int length = buffer[1];
 
         int remainingLength = length - bufPos + 2;
 
         int readCnt = readFromSocket(self, buffer + bufPos, remainingLength);
 
-        if (readCnt == remainingLength) {
+        if (readCnt == remainingLength)
+        {
             self->recvBufPos = 0;
             return length + 2;
         }
-        else if (readCnt == -1) {
+        else if (readCnt == -1)
+        {
             self->recvBufPos = 0;
             return -1;
         }
-        else {
+        else
+        {
             self->recvBufPos = bufPos + readCnt;
             return 0;
         }
@@ -644,8 +1157,10 @@ receiveMessage(CS104_Connection self)
 static bool
 checkConfirmTimeout(CS104_Connection self, uint64_t currentTime)
 {
-    if (currentTime > self->lastConfirmationTime) {
-        if ((currentTime - self->lastConfirmationTime) >= (uint32_t) (self->parameters.t2 * 1000)) {
+    if (currentTime > self->lastConfirmationTime)
+    {
+        if ((currentTime - self->lastConfirmationTime) >= (uint32_t)(self->parameters.t2 * 1000))
+        {
             return true;
         }
     }
@@ -656,10 +1171,49 @@ checkConfirmTimeout(CS104_Connection self, uint64_t currentTime)
 static void
 confirmOutstandingMessages(CS104_Connection self)
 {
-    self->lastConfirmationTime = Hal_getTimeInMs();
+    self->lastConfirmationTime = Hal_getMonotonicTimeInMs();
     self->unconfirmedReceivedIMessages = 0;
     self->timeoutT2Trigger = false;
     sendSMessage(self);
+}
+
+/* returns true when the ASDU was handled by the plugin and can be discarded */
+static bool
+callPluginsToHandleAsdu(CS104_Connection self, CS101_ASDU asdu)
+{
+    bool retVal = false;
+
+#ifdef SEC_AUTH_60870_5_7
+    if (self->secureEndpoint)
+    {
+        if (SecureEndpoint_asduReceived(self->secureEndpoint, &(self->peerConnection), asdu, NULL, 0))
+        {
+            return true;
+        }
+    }
+#endif /* SEC_AUTH_60870_5_7 */
+
+    if (self->plugins)
+    {
+        LinkedList pluginElem = LinkedList_getNext(self->plugins);
+
+        while (pluginElem)
+        {
+            CS101_MasterPlugin plugin = (CS101_MasterPlugin)LinkedList_getData(pluginElem);
+
+            CS101_MasterPlugin_Result result = plugin->handleAsdu(plugin->parameter, &(self->peerConnection), asdu);
+
+            if (result == CS101_MASTER_PLUGIN_RESULT_HANDLED)
+            {
+                retVal = true;
+                break;
+            }
+
+            pluginElem = LinkedList_getNext(pluginElem);
+        }
+    }
+
+    return retVal;
 }
 
 static bool
@@ -667,115 +1221,114 @@ checkMessage(CS104_Connection self, uint8_t* buffer, int msgSize)
 {
     bool retVal = true;
 
-    if ((buffer[2] & 1) == 0) { /* I format frame */
-
-        if (self->timeoutT2Trigger == false) {
+    if ((buffer[2] & 1) == 0) /* I format frame */
+    {
+        if (self->timeoutT2Trigger == false)
+        {
             self->timeoutT2Trigger = true;
-            self->lastConfirmationTime = Hal_getTimeInMs(); /* start timeout T2 */
+            self->lastConfirmationTime = Hal_getMonotonicTimeInMs(); /* start timeout T2 */
         }
 
-        if (msgSize < 7) {
+        if (msgSize < 7)
+        {
             DEBUG_PRINT("I msg too small!\n");
-            retVal =  false;
+            retVal = false;
 
             goto exit_function;
         }
 
-        int frameSendSequenceNumber = ((buffer [3] * 0x100) + (buffer [2] & 0xfe)) / 2;
-        int frameRecvSequenceNumber = ((buffer [5] * 0x100) + (buffer [4] & 0xfe)) / 2;
+        int frameSendSequenceNumber = ((buffer[3] * 0x100) + (buffer[2] & 0xfe)) / 2;
+        int frameRecvSequenceNumber = ((buffer[5] * 0x100) + (buffer[4] & 0xfe)) / 2;
 
         DEBUG_PRINT("Received I frame: N(S) = %i N(R) = %i\n", frameSendSequenceNumber, frameRecvSequenceNumber);
 
         /* check the receive sequence number N(R) - connection will be closed on an unexpected value */
-        if (frameSendSequenceNumber != self->receiveCount) {
+        if (frameSendSequenceNumber != self->receiveCount)
+        {
             DEBUG_PRINT("Sequence error: Close connection!");
 
-            retVal =  false;
+            retVal = false;
 
             goto exit_function;
         }
 
-        if (checkSequenceNumber(self, frameRecvSequenceNumber) == false) {
-            retVal =  false;
+        if (checkSequenceNumber(self, frameRecvSequenceNumber) == false)
+        {
+            retVal = false;
 
             goto exit_function;
         }
-            
 
         self->receiveCount = (self->receiveCount + 1) % 32768;
         self->unconfirmedReceivedIMessages++;
 
-        CS101_ASDU asdu = CS101_ASDU_createFromBuffer((CS101_AppLayerParameters)&(self->alParameters), buffer + 6, msgSize - 6);
+        struct sCS101_ASDU _asdu;
 
-        if (asdu != NULL) {
-            if (self->receivedHandler != NULL)
-                self->receivedHandler(self->receivedHandlerParameter, -1, asdu);
+        CS101_ASDU asdu = CS101_ASDU_createFromBufferEx(&_asdu, (CS101_AppLayerParameters) & (self->alParameters),
+                                                        buffer + 6, msgSize - 6);
 
-            CS101_ASDU_destroy(asdu);
+        if (asdu)
+        {
+            if (callPluginsToHandleAsdu(self, asdu) == false)
+            {
+                if (self->receivedHandler != NULL)
+                    self->receivedHandler(self->receivedHandlerParameter, 0, asdu);
+            }
         }
-        else {
-            retVal =  false;
+        else
+        {
+            retVal = false;
 
             goto exit_function;
         }
-
     }
-    else if ((buffer[2] & 0x03) == 0x03) { /* U format frame */
-
+    else if ((buffer[2] & 0x03) == 0x03) /* U format frame */
+    {
         DEBUG_PRINT("Received U frame\n");
 
         self->uMessageTimeout = 0;
 
-        if (buffer[2] == 0x43) { /* Check for TESTFR_ACT message */
+        if (buffer[2] == 0x43)
+        { /* Check for TESTFR_ACT message */
             DEBUG_PRINT("Send TESTFR_CON\n");
-#if (CONFIG_USE_SEMAPHORES == 1)
-            Semaphore_wait(self->socketWriteLock);
-#endif
+
             writeToSocket(self, TESTFR_CON_MSG, TESTFR_CON_MSG_SIZE);
-#if (CONFIG_USE_SEMAPHORES == 1)
-            Semaphore_post(self->socketWriteLock);
-#endif
         }
-        else if (buffer[2] == 0x83) { /* TESTFR_CON */
+        else if (buffer[2] == 0x83)
+        { /* TESTFR_CON */
             DEBUG_PRINT("Rcvd TESTFR_CON\n");
-            self->outstandingTestFCConMessages = 0;
+            self->outstandingTestFRConMessages = 0;
         }
-        else if (buffer[2] == 0x07) { /* STARTDT_ACT */
+        else if (buffer[2] == 0x07)
+        { /* STARTDT_ACT */
             DEBUG_PRINT("Send STARTDT_CON\n");
-#if (CONFIG_USE_SEMAPHORES == 1)
-            Semaphore_wait(self->socketWriteLock);
-#endif
+
             writeToSocket(self, STARTDT_CON_MSG, STARTDT_CON_MSG_SIZE);
-#if (CONFIG_USE_SEMAPHORES == 1)
-            Semaphore_post(self->socketWriteLock);
-#endif
+
             self->conState = STATE_ACTIVE;
         }
-        else if (buffer[2] == 0x0b) { /* STARTDT_CON */
+        else if (buffer[2] == 0x0b)
+        { /* STARTDT_CON */
             DEBUG_PRINT("Received STARTDT_CON\n");
 
             self->conState = STATE_ACTIVE;
-
-            if (self->connectionHandler != NULL)
-                self->connectionHandler(self->connectionHandlerParameter, self, CS104_CONNECTION_STARTDT_CON_RECEIVED);
         }
-        else if (buffer[2] == 0x23) { /* STOPDT_CON */
+        else if (buffer[2] == 0x23)
+        { /* STOPDT_CON */
             DEBUG_PRINT("Received STOPDT_CON\n");
 
             self->conState = STATE_INACTIVE;
-
-            if (self->connectionHandler != NULL)
-                self->connectionHandler(self->connectionHandlerParameter, self, CS104_CONNECTION_STOPDT_CON_RECEIVED);
         }
-
     }
-    else if (buffer [2] == 0x01) { /* S-message */
+    else if (buffer[2] == 0x01) /* S-message */
+    {
         int seqNo = (buffer[4] + buffer[5] * 0x100) / 2;
 
         DEBUG_PRINT("Rcvd S(%i) (own sendcounter = %i)\n", seqNo, self->sendCount);
 
-        if (checkSequenceNumber(self, seqNo) == false) {
-            retVal =  false;
+        if (checkSequenceNumber(self, seqNo) == false)
+        {
+            retVal = false;
 
             goto exit_function;
         }
@@ -793,46 +1346,47 @@ handleTimeouts(CS104_Connection self)
 {
     bool retVal = true;
 
-    uint64_t currentTime = Hal_getTimeInMs();
+    uint64_t currentTime = Hal_getMonotonicTimeInMs();
 
 #if (CONFIG_USE_SEMAPHORES == 1)
     Semaphore_wait(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
-    if (currentTime > self->nextT3Timeout) {
-
-        if (self->outstandingTestFCConMessages > 2) {
+    if (currentTime > self->nextT3Timeout)
+    {
+        if (self->outstandingTestFRConMessages > 2)
+        {
             DEBUG_PRINT("Timeout for TESTFR_CON message\n");
 
             /* close connection */
             retVal = false;
             goto exit_function;
         }
-        else {
+        else
+        {
             DEBUG_PRINT("U message T3 timeout\n");
-#if (CONFIG_USE_SEMAPHORES == 1)
-            Semaphore_wait(self->socketWriteLock);
-#endif
+
             writeToSocket(self, TESTFR_ACT_MSG, TESTFR_ACT_MSG_SIZE);
-#if (CONFIG_USE_SEMAPHORES == 1)
-            Semaphore_post(self->socketWriteLock);
-#endif
+
             self->uMessageTimeout = currentTime + (self->parameters.t1 * 1000);
-            self->outstandingTestFCConMessages++;
+            self->outstandingTestFRConMessages++;
 
             resetT3Timeout(self);
         }
     }
 
-    if (self->unconfirmedReceivedIMessages > 0) {
-
-        if (checkConfirmTimeout(self, currentTime)) {
+    if (self->unconfirmedReceivedIMessages > 0)
+    {
+        if (checkConfirmTimeout(self, currentTime))
+        {
             confirmOutstandingMessages(self);
         }
     }
 
-    if (self->uMessageTimeout != 0) {
-        if (currentTime > self->uMessageTimeout) {
+    if (self->uMessageTimeout != 0)
+    {
+        if (currentTime > self->uMessageTimeout)
+        {
             DEBUG_PRINT("U message T1 timeout\n");
             retVal = false;
             goto exit_function;
@@ -840,20 +1394,18 @@ handleTimeouts(CS104_Connection self)
     }
 
     /* check if counterpart confirmed I messages */
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->sentASDUsLock);
-#endif
-    if (self->oldestSentASDU != -1) {
-        if (currentTime > self->sentASDUs[self->oldestSentASDU].sentTime) {
-            if ((currentTime - self->sentASDUs[self->oldestSentASDU].sentTime) >= (uint64_t) (self->parameters.t1 * 1000)) {
+    if (self->oldestSentASDU != -1)
+    {
+        if (currentTime > self->sentASDUs[self->oldestSentASDU].sentTime)
+        {
+            if ((currentTime - self->sentASDUs[self->oldestSentASDU].sentTime) >=
+                (uint64_t)(self->parameters.t1 * 1000))
+            {
                 DEBUG_PRINT("I message timeout\n");
                 retVal = false;
             }
         }
     }
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_post(self->sentASDUsLock);
-#endif
 
 exit_function:
 
@@ -862,24 +1414,6 @@ exit_function:
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
     return retVal;
-}
-
-static bool
-isRunning(CS104_Connection self)
-{
-    bool isRunning;
-
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->conStateLock);
-#endif /* (CONFIG_USE_SEMAPHORES == 1) */
-
-    isRunning = self->running;
-
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_post(self->conStateLock);
-#endif /* (CONFIG_USE_SEMAPHORES == 1) */
-
-    return isRunning;
 }
 
 static bool
@@ -922,7 +1456,7 @@ isClose(CS104_Connection self)
 static void*
 handleConnection(void* parameter)
 {
-    CS104_Connection self = (CS104_Connection) parameter;
+    CS104_Connection self = (CS104_Connection)parameter;
 
     CS104_ConnectionEvent event = CS104_CONNECTION_OPENED;
 
@@ -930,21 +1464,24 @@ handleConnection(void* parameter)
 
     self->socket = TcpSocket_create();
 
-    if (self->socket) {
+    if (self->socket)
+    {
         Socket_setConnectTimeout(self->socket, self->connectTimeoutInMs);
 
-        if (self->localIpAddress) {
+        if (self->localIpAddress)
+        {
             Socket_bind(self->socket, self->localIpAddress, self->localTcpPort);
         }
 
-        if (Socket_connect(self->socket, self->hostname, self->tcpPort)) {
-
+        if (Socket_connect(self->socket, self->hostname, self->tcpPort))
+        {
 #if (CONFIG_USE_SEMAPHORES == 1)
             Semaphore_wait(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
 #if (CONFIG_CS104_SUPPORT_TLS == 1)
-            if (self->tlsConfig != NULL) {
+            if (self->tlsConfig != NULL)
+            {
                 self->tlsSocket = TLSSocket_create(self->socket, self->tlsConfig, false);
 
                 if (self->tlsSocket)
@@ -962,8 +1499,8 @@ handleConnection(void* parameter)
             Semaphore_post(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
-            if (isRunning(self)) {
-
+            if (isRunning(self))
+            {
 #if (CONFIG_USE_SEMAPHORES == 1)
                 Semaphore_wait(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
@@ -975,22 +1512,23 @@ handleConnection(void* parameter)
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
                 /* Call connection handler */
-                if (self->connectionHandler)
-                    self->connectionHandler(self->connectionHandlerParameter, self, CS104_CONNECTION_OPENED);
+                invokeConnectionHandler(self, CS104_CONNECTION_OPENED);
 
                 HandleSet handleSet = Handleset_new();
 
                 bool loopRunning = true;
 
-                while (loopRunning) {
-
+                while (loopRunning)
+                {
                     Handleset_reset(handleSet);
                     Handleset_addSocket(handleSet, self->socket);
 
-                    if (Handleset_waitReady(handleSet, 100)) {
+                    if (Handleset_waitReady(handleSet, 100))
+                    {
                         int bytesRec = receiveMessage(self);
 
-                        if (bytesRec == -1) {
+                        if (bytesRec == -1)
+                        {
                             loopRunning = false;
 
 #if (CONFIG_USE_SEMAPHORES == 1)
@@ -1004,30 +1542,55 @@ handleConnection(void* parameter)
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
                         }
 
-                        if (bytesRec > 0) {
-
+                        if (bytesRec > 0)
+                        {
                             if (self->rawMessageHandler)
-                                self->rawMessageHandler(self->rawMessageHandlerParameter, self->recvBuffer, bytesRec, false);
+                                self->rawMessageHandler(self->rawMessageHandlerParameter, self->recvBuffer, bytesRec,
+                                                        false);
 
 #if (CONFIG_USE_SEMAPHORES == 1)
                             Semaphore_wait(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
-                            if (checkMessage(self, self->recvBuffer, bytesRec) == false) {
+                            CS104_ConState oldState = self->conState;
+
+                            if (checkMessage(self, self->recvBuffer, bytesRec) == false)
+                            {
                                 /* close connection on error */
                                 loopRunning = false;
 
                                 self->failure = true;
                             }
 
+                            CS104_ConState newState = self->conState;
+
 #if (CONFIG_USE_SEMAPHORES == 1)
                             Semaphore_post(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
+
+                            /* call connection handler when required */
+                            if (newState != oldState)
+                            {
+                                if (newState == STATE_ACTIVE)
+                                    invokeConnectionHandler(self, CS104_CONNECTION_STARTDT_CON_RECEIVED);
+                                else if (newState == STATE_INACTIVE)
+                                    invokeConnectionHandler(self, CS104_CONNECTION_STOPDT_CON_RECEIVED);
+                            }
                         }
 
-                        if ((self->unconfirmedReceivedIMessages >= self->parameters.w) || (self->conState == STATE_WAITING_FOR_STOPDT_CON)) {
+#if (CONFIG_USE_SEMAPHORES == 1)
+                        Semaphore_wait(self->conStateLock);
+#endif /* (CONFIG_USE_SEMAPHORES == 1) */
+
+                        if ((self->unconfirmedReceivedIMessages >= self->parameters.w) ||
+                            ((self->conState == STATE_WAITING_FOR_STOPDT_CON) && (self->unconfirmedReceivedIMessages > 0)))
+                        {
                             confirmOutstandingMessages(self);
                         }
+
+#if (CONFIG_USE_SEMAPHORES == 1)
+                        Semaphore_post(self->conStateLock);
+#endif /* (CONFIG_USE_SEMAPHORES == 1) */
                     }
 
                     if (handleTimeouts(self) == false)
@@ -1035,6 +1598,46 @@ handleConnection(void* parameter)
 
                     if (isClose(self))
                         loopRunning = false;
+
+#if (CONFIG_CS104_SUPPORT_TLS == 1)
+                    if (self->tlsSocket != NULL)
+                    {
+                        if (TLSSocket_tick(self->tlsSocket) == false)
+                        {
+                            loopRunning = false;
+                        }
+                    }
+#endif /* (CONFIG_CS104_SUPPORT_TLS == 1) */
+
+#ifdef SEC_AUTH_60870_5_7
+                    if (self->secureEndpoint)
+                    {
+                        if (self->conState == STATE_ACTIVE)
+                        {
+                            if (SecureEndpoint_runTask(self->secureEndpoint, &(self->peerConnection)) == false)
+                            {
+                                event = CS104_CONNECTION_CLOSED;
+
+                                loopRunning = false;
+                            }
+                        }
+                    }
+#endif /* SEC_AUTH_60870_5_7 */
+
+                    if (self->plugins)
+                    {
+                        LinkedList pluginElem = LinkedList_getNext(self->plugins);
+
+                        while (pluginElem)
+                        {
+                            CS101_MasterPlugin plugin = (CS101_MasterPlugin)LinkedList_getData(pluginElem);
+
+                            if (plugin->runTask)
+                                plugin->runTask(plugin->parameter, &(self->peerConnection));
+
+                            pluginElem = LinkedList_getNext(pluginElem);
+                        }
+                    }
                 }
 
                 Handleset_destroy(handleSet);
@@ -1043,7 +1646,8 @@ handleConnection(void* parameter)
                 event = CS104_CONNECTION_CLOSED;
             }
         }
-        else {
+        else
+        {
 #if (CONFIG_USE_SEMAPHORES == 1)
             Semaphore_wait(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
@@ -1062,41 +1666,49 @@ handleConnection(void* parameter)
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
         /* Confirm all unconfirmed received I-messages before closing the connection */
-        if (self->unconfirmedReceivedIMessages > 0) {
+        if (self->unconfirmedReceivedIMessages > 0)
+        {
             confirmOutstandingMessages(self);
         }
 
-    #if (CONFIG_CS104_SUPPORT_TLS == 1)
+#if (CONFIG_CS104_SUPPORT_TLS == 1)
         if (self->tlsSocket)
+        {
             TLSSocket_close(self->tlsSocket);
-    #endif
+            self->tlsSocket = NULL;
+        }
+#endif
 
         Socket_destroy(self->socket);
+        self->socket = NULL;
 
         self->conState = STATE_IDLE;
+
+        self->running = false;
 
 #if (CONFIG_USE_SEMAPHORES == 1)
         Semaphore_post(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
     }
-    else {
-    	DEBUG_PRINT("Failed to create socket\n");
+    else
+    {
+        DEBUG_PRINT("Failed to create socket\n");
+
+#if (CONFIG_USE_SEMAPHORES == 1)
+        Semaphore_wait(self->conStateLock);
+#endif /* (CONFIG_USE_SEMAPHORES == 1) */
+
+        self->running = false;
+
+#if (CONFIG_USE_SEMAPHORES == 1)
+        Semaphore_post(self->conStateLock);
+#endif /* (CONFIG_USE_SEMAPHORES == 1) */
     }
 
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->conStateLock);
-#endif /* (CONFIG_USE_SEMAPHORES == 1) */
-
-    self->running = false;
-
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_post(self->conStateLock);
-#endif /* (CONFIG_USE_SEMAPHORES == 1) */
-
     /* Call connection handler */
-    if ((event == CS104_CONNECTION_CLOSED) || (event == CS104_CONNECTION_FAILED)) {
-        if (self->connectionHandler)
-            self->connectionHandler(self->connectionHandlerParameter, self, event);
+    if ((event == CS104_CONNECTION_CLOSED) || (event == CS104_CONNECTION_FAILED))
+    {
+        invokeConnectionHandler(self, event);
     }
 
     return NULL;
@@ -1119,12 +1731,13 @@ CS104_Connection_connectAsync(CS104_Connection self)
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
 #if (CONFIG_USE_THREADS == 1)
-    if (self->connectionHandlingThread) {
+    if (self->connectionHandlingThread)
+    {
         Thread_destroy(self->connectionHandlingThread);
         self->connectionHandlingThread = NULL;
     }
 
-    self->connectionHandlingThread = Thread_create(handleConnection, (void*) self, false);
+    self->connectionHandlingThread = Thread_create(handleConnection, (void*)self, false);
 
     if (self->connectionHandlingThread)
         Thread_start(self->connectionHandlingThread);
@@ -1163,36 +1776,6 @@ CS104_Connection_setRawMessageHandler(CS104_Connection self, IEC60870_RawMessage
     self->rawMessageHandlerParameter = parameter;
 }
 
-static void
-encodeIdentificationField(CS104_Connection self, Frame frame, TypeID typeId,
-        int vsq, CS101_CauseOfTransmission cot, int ca)
-{
-    T104Frame_setNextByte(frame, typeId);
-    T104Frame_setNextByte(frame, (uint8_t) vsq);
-
-    /* encode COT */
-    T104Frame_setNextByte(frame, (uint8_t) cot);
-    if (self->alParameters.sizeOfCOT == 2)
-        T104Frame_setNextByte(frame, (uint8_t) self->alParameters.originatorAddress);
-
-    /* encode CA */
-    T104Frame_setNextByte(frame, (uint8_t)(ca & 0xff));
-    if (self->alParameters.sizeOfCA == 2)
-        T104Frame_setNextByte(frame, (uint8_t) ((ca & 0xff00) >> 8));
-}
-
-static void
-encodeIOA(CS104_Connection self, Frame frame, int ioa)
-{
-    T104Frame_setNextByte(frame, (uint8_t) (ioa & 0xff));
-
-    if (self->alParameters.sizeOfIOA > 1)
-        T104Frame_setNextByte(frame, (uint8_t) ((ioa / 0x100) & 0xff));
-
-    if (self->alParameters.sizeOfIOA > 2)
-        T104Frame_setNextByte(frame, (uint8_t) ((ioa / 0x10000) & 0xff));
-}
-
 void
 CS104_Connection_sendStartDT(CS104_Connection self)
 {
@@ -1200,19 +1783,24 @@ CS104_Connection_sendStartDT(CS104_Connection self)
     Semaphore_wait(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
-    self->conState = STATE_WAITING_FOR_STARTDT_CON;
+    if (self->socket)
+    {
+        self->conState = STATE_WAITING_FOR_STARTDT_CON;
+        self->uMessageTimeout = Hal_getMonotonicTimeInMs() + (self->parameters.t1 * 1000);
 
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->socketWriteLock);
-#endif
-    writeToSocket(self, STARTDT_ACT_MSG, STARTDT_ACT_MSG_SIZE);
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_post(self->socketWriteLock);
-#endif
+        writeToSocket(self, STARTDT_ACT_MSG, STARTDT_ACT_MSG_SIZE);
+    }
 
 #if (CONFIG_USE_SEMAPHORES == 1)
     Semaphore_post(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
+}
+
+/* this function is only for test purposes and not part of the API! */
+int
+CS104_Connection_sendMessage(CS104_Connection self, uint8_t* message, int messageSize)
+{
+    return writeToSocket(self, message, messageSize);
 }
 
 void
@@ -1222,136 +1810,73 @@ CS104_Connection_sendStopDT(CS104_Connection self)
     Semaphore_wait(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 
-    confirmOutstandingMessages(self);
+    if (self->socket)
+    {
+        if (self->unconfirmedReceivedIMessages > 0)
+            confirmOutstandingMessages(self);
 
-    self->conState = STATE_WAITING_FOR_STOPDT_CON;
+        self->conState = STATE_WAITING_FOR_STOPDT_CON;
+        self->uMessageTimeout = Hal_getMonotonicTimeInMs() + (self->parameters.t1 * 1000);
 
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->socketWriteLock);
-#endif
-    writeToSocket(self, STOPDT_ACT_MSG, STOPDT_ACT_MSG_SIZE);
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_post(self->socketWriteLock);
-#endif
+        writeToSocket(self, STOPDT_ACT_MSG, STOPDT_ACT_MSG_SIZE);
+    }
 
 #if (CONFIG_USE_SEMAPHORES == 1)
     Semaphore_post(self->conStateLock);
 #endif /* (CONFIG_USE_SEMAPHORES == 1) */
 }
 
-static void
-sendIMessageAndUpdateSentASDUs(CS104_Connection self, Frame frame)
+bool
+CS104_Connection_sendInterrogationCommand(CS104_Connection self, CS101_CauseOfTransmission cot, int ca,
+                                          QualifierOfInterrogation qoi)
 {
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_wait(self->sentASDUsLock);
-#endif
+    struct sInterrogationCommand _interrogationCommand;
 
-    int currentIndex = 0;
+    InterrogationCommand interrogationCommand = InterrogationCommand_create(&_interrogationCommand, 0, qoi);
 
-    if (self->oldestSentASDU == -1) {
-        self->oldestSentASDU = 0;
-        self->newestSentASDU = 0;
-
-    } else {
-        currentIndex = (self->newestSentASDU + 1) % self->maxSentASDUs;
-    }
-
-    self->sentASDUs [currentIndex].seqNo = sendIMessage (self, frame);
-    self->sentASDUs [currentIndex].sentTime = Hal_getTimeInMs();
-
-    self->newestSentASDU = currentIndex;
-
-#if (CONFIG_USE_SEMAPHORES == 1)
-    Semaphore_post(self->sentASDUsLock);
-#endif
-}
-
-static bool
-sendASDUInternal(CS104_Connection self, Frame frame)
-{
-    bool retVal = false;
-
-    if (isRunning(self)) {
-        if (isSentBufferFull(self) == false) {
-            sendIMessageAndUpdateSentASDUs(self, frame);
-            retVal = true;
-        }
-    }
-
-    T104Frame_destroy(frame);
-
-    return retVal;
+    return CS104_Connection_sendProcessCommandEx(self, cot, ca, (InformationObject)interrogationCommand);
 }
 
 bool
-CS104_Connection_sendInterrogationCommand(CS104_Connection self, CS101_CauseOfTransmission cot, int ca, QualifierOfInterrogation qoi)
+CS104_Connection_sendCounterInterrogationCommand(CS104_Connection self, CS101_CauseOfTransmission cot, int ca,
+                                                 uint8_t qcc)
 {
-    Frame frame = (Frame) T104Frame_create();
+    struct sCounterInterrogationCommand _counterInterrogationCommand;
 
-    encodeIdentificationField(self, frame, C_IC_NA_1, 1, cot, ca);
+    CounterInterrogationCommand counterInterrogationCommand =
+        CounterInterrogationCommand_create(&_counterInterrogationCommand, 0, qcc);
 
-    encodeIOA(self, frame, 0);
-
-    /* encode QOI (7.2.6.22) */
-    T104Frame_setNextByte(frame, qoi); /* 20 = station interrogation */
-
-    return sendASDUInternal(self, frame);
-}
-
-bool
-CS104_Connection_sendCounterInterrogationCommand(CS104_Connection self, CS101_CauseOfTransmission cot, int ca, uint8_t qcc)
-{
-    Frame frame = (Frame) T104Frame_create();
-
-    encodeIdentificationField(self, frame, C_CI_NA_1, 1, cot, ca);
-
-    encodeIOA(self, frame, 0);
-
-    /* encode QCC */
-    T104Frame_setNextByte(frame, qcc);
-
-    return sendASDUInternal(self, frame);
+    return CS104_Connection_sendProcessCommandEx(self, cot, ca, (InformationObject)counterInterrogationCommand);
 }
 
 bool
 CS104_Connection_sendReadCommand(CS104_Connection self, int ca, int ioa)
 {
-    Frame frame = (Frame) T104Frame_create();
+    struct sReadCommand _readCommand;
 
-    encodeIdentificationField(self, frame, C_RD_NA_1, 1, CS101_COT_REQUEST, ca);
+    ReadCommand readCommand = ReadCommand_create(&_readCommand, ioa);
 
-    encodeIOA(self, frame, ioa);
-
-    return sendASDUInternal(self, frame);
+    return CS104_Connection_sendProcessCommandEx(self, CS101_COT_REQUEST, ca, (InformationObject)readCommand);
 }
 
 bool
 CS104_Connection_sendClockSyncCommand(CS104_Connection self, int ca, CP56Time2a newTime)
 {
-    Frame frame = (Frame) T104Frame_create();
+    struct sClockSynchronizationCommand _clockSyncCommand;
 
-    encodeIdentificationField(self, frame, C_CS_NA_1, 1, CS101_COT_ACTIVATION, ca);
+    ClockSynchronizationCommand clockSyncCommand = ClockSynchronizationCommand_create(&_clockSyncCommand, 0, newTime);
 
-    encodeIOA(self, frame, 0);
-
-    T104Frame_appendBytes(frame, CP56Time2a_getEncodedValue(newTime), 7);
-
-    return sendASDUInternal(self, frame);
+    return CS104_Connection_sendProcessCommandEx(self, CS101_COT_ACTIVATION, ca, (InformationObject)clockSyncCommand);
 }
 
 bool
 CS104_Connection_sendTestCommand(CS104_Connection self, int ca)
 {
-    Frame frame = (Frame) T104Frame_create();
+    struct sTestCommand _testCommand;
 
-    encodeIdentificationField(self, frame, C_TS_NA_1, 1, CS101_COT_ACTIVATION, ca);
+    TestCommand testCommand = TestCommand_create(&_testCommand);
 
-    encodeIOA(self, frame, 0);
-
-    T104Frame_setNextByte(frame, 0xcc);
-    T104Frame_setNextByte(frame, 0x55);
-
-    return sendASDUInternal(self, frame);
+    return CS104_Connection_sendProcessCommandEx(self, CS101_COT_ACTIVATION, ca, (InformationObject)testCommand);
 }
 
 bool
@@ -1361,46 +1886,79 @@ CS104_Connection_sendTestCommandWithTimestamp(CS104_Connection self, int ca, uin
 
     TestCommandWithCP56Time2a testCommand = TestCommandWithCP56Time2a_create(&_testCommand, tsc, timestamp);
 
-    return CS104_Connection_sendProcessCommandEx(self, CS101_COT_ACTIVATION, ca, (InformationObject) testCommand);
+    return CS104_Connection_sendProcessCommandEx(self, CS101_COT_ACTIVATION, ca, (InformationObject)testCommand);
 }
 
 bool
-CS104_Connection_sendProcessCommand(CS104_Connection self, TypeID typeId, CS101_CauseOfTransmission cot, int ca, InformationObject sc)
+CS104_Connection_sendProcessCommand(CS104_Connection self, TypeID typeId, CS101_CauseOfTransmission cot, int ca,
+                                    InformationObject sc)
 {
-    Frame frame = (Frame) T104Frame_create();
+    UNUSED_PARAMETER(typeId);
 
-    if (typeId == 0)
-        typeId = InformationObject_getType(sc);
-
-    encodeIdentificationField (self, frame, typeId, 1 /* SQ:false; NumIX:1 */, cot, ca);
-
-    InformationObject_encode(sc, frame, (CS101_AppLayerParameters) &(self->alParameters), false);
-
-    return sendASDUInternal(self, frame);
+    return CS104_Connection_sendProcessCommandEx(self, cot, ca, sc);
 }
 
 bool
-CS104_Connection_sendProcessCommandEx(CS104_Connection self, CS101_CauseOfTransmission cot, int ca, InformationObject sc)
+CS104_Connection_sendProcessCommandEx(CS104_Connection self, CS101_CauseOfTransmission cot, int ca,
+                                      InformationObject sc)
 {
-    Frame frame = (Frame) T104Frame_create();
+    sCS101_StaticASDU sAsdu;
 
-    TypeID typeId = InformationObject_getType(sc);
+    CS101_ASDU asdu = CS101_ASDU_initializeStatic((CS101_StaticASDU)&sAsdu, &(self->alParameters), false, cot,
+                                                  self->alParameters.originatorAddress, ca, false, false);
 
-    encodeIdentificationField (self, frame, typeId, 1 /* SQ:false; NumIX:1 */, cot, ca);
+    CS101_ASDU_addInformationObject(asdu, sc);
 
-    InformationObject_encode(sc, frame, (CS101_AppLayerParameters) &(self->alParameters), false);
-
-    return sendASDUInternal(self, frame);
+    return CS104_Connection_sendASDU(self, asdu);
 }
 
 bool
 CS104_Connection_sendASDU(CS104_Connection self, CS101_ASDU asdu)
 {
-    Frame frame = (Frame) T104Frame_create();
+    bool asduSent = false;
 
-    CS101_ASDU_encode(asdu, frame);
+#ifdef SEC_AUTH_60870_5_7
+    if (self->secureEndpoint)
+    {
+        if (SecureEndpoint_sendAsdu(self->secureEndpoint, &(self->peerConnection), asdu))
+        {
+            return true;
+        }
+    }
+#endif /* SEC_AUTH_60870_5_7 */
 
-    return sendASDUInternal(self, frame);
+    /* call plugins */
+    if (self->plugins)
+    {
+        LinkedList pluginElem = LinkedList_getNext(self->plugins);
+
+        while (pluginElem)
+        {
+            CS101_MasterPlugin plugin = (CS101_MasterPlugin)LinkedList_getData(pluginElem);
+
+            CS101_MasterPlugin_Result result = plugin->sendAsdu(plugin->parameter, &(self->peerConnection), asdu);
+
+            if (result == CS101_MASTER_PLUGIN_RESULT_HANDLED)
+            {
+                asduSent = true;
+            }
+
+            pluginElem = LinkedList_getNext(pluginElem);
+        }
+    }
+
+    if (asduSent == false)
+    {
+        struct sT104Frame _frame;
+
+        Frame frame = (Frame)T104Frame_createEx(&_frame);
+
+        CS101_ASDU_encode(asdu, frame);
+
+        return sendASDUInternal(self, frame);
+    }
+
+    return true;
 }
 
 bool
@@ -1408,4 +1966,3 @@ CS104_Connection_isTransmitBufferFull(CS104_Connection self)
 {
     return isSentBufferFull(self);
 }
-
