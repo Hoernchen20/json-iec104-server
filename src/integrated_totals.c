@@ -1,5 +1,6 @@
 #include "hal_thread.h"
 
+#include "cp56time.h"
 #include "datamodel.h"
 
 #include "integrated_totals.h"
@@ -12,16 +13,17 @@ bool integrated_totals_is_due(const struct tm *local_time)
     return local_time->tm_sec == SEND_AT_SECOND;
 }
 
-void integrated_totals_send(CS101_AppLayerParameters parameters, int sequence_number, AsduSink sink, void *context)
+void integrated_totals_send(CS101_AppLayerParameters parameters, int sequence_number, const CP56Time2a time,
+                            AsduSink sink, void *context)
 {
     struct sBinaryCounterReading counters[NUMBERS_OF_M_IT_TB_1];
     datamodel_get_integrated_totals(counters, sequence_number);
 
     AsduBatch batch;
     asdu_batch_begin(&batch, parameters, CS101_COT_SPONTANEOUS, sink, context);
-    IntegratedTotals io = IntegratedTotals_create(NULL, 0, &counters[0]);
+    IntegratedTotalsWithCP56Time2a io = IntegratedTotalsWithCP56Time2a_create(NULL, 0, &counters[0], time);
     for (int i = 0; i < NUMBERS_OF_M_IT_TB_1; i++) {
-        IntegratedTotals_create(io, BASE_ADDRESS_M_IT_NA_1 + i, &counters[i]);
+        IntegratedTotalsWithCP56Time2a_create(io, BASE_ADDRESS_M_IT_TB_1 + i, &counters[i], time);
         asdu_batch_add(&batch, (InformationObject) io);
     }
     InformationObject_destroy((InformationObject) io);
@@ -44,7 +46,9 @@ static void *integrated_totals_thread(void *arg)
         localtime_r(&now, &local_time);
 
         if (integrated_totals_is_due(&local_time) && CS104_Slave_getOpenConnections(task->slave) > 0) {
-            integrated_totals_send(CS104_Slave_getAppLayerParameters(task->slave), sequence_number,
+            struct sCP56Time2a time;
+            cp56time_set_now(&time);
+            integrated_totals_send(CS104_Slave_getAppLayerParameters(task->slave), sequence_number, &time,
                                    enqueue_to_slave, task->slave);
             sequence_number++;
         }

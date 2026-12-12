@@ -6,7 +6,7 @@ Supported ASDU types in monitoring direction:
 * M_SP_TB_1 (Single-point information with time tag CP56Time2a)
 * M_DP_TB_1 (Double-point information with time tag CP56Time2a)
 * M_ME_TD_1 (Measured value, normalized value with time tag CP56Time2a)
-* M_IT_NA_1 (Integrated totals)
+* M_IT_TB_1 (Integrated totals with time tag CP56Time2a)
 
 Supported ASDU types in control direction:
 * C_SC_NA_1 (Single command)
