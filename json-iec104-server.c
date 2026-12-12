@@ -4,6 +4,7 @@
 #include <string.h>
 #include <signal.h>
 #include <time.h>
+#include <math.h>
 #include <pthread.h>
 
 #include "iec60870_slave.h"
@@ -12,7 +13,7 @@
 #include "hal_thread.h"
 #include "hal_time.h"
 
-#include "cJSON/cJSON.h"
+#include "cJSON.h"
 
 #include "server_config.h"
 
@@ -459,12 +460,14 @@ int main(int argc, char** argv)
     char input[1000];
     setvbuf(stdout, NULL, _IOLBF, 1024);
     int status_json_parse = 0;
-    TypeID type;
-    double value;
-    int address;
-    int qualifier;
 
     while (running) {
+        /* reset per message; sentinels must never match a valid value */
+        int type = -1;
+        double value = NAN;
+        int address = -1;
+        int qualifier = IEC60870_QUALITY_GOOD;
+
         if(fgets(input, 1000, stdin) == NULL) {
             printf("{\"error\":\"get input string failed\"}\n");
             continue;
