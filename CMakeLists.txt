@@ -56,12 +56,52 @@ find_package(Threads REQUIRED)
 
 # --- Application -------------------------------------------------------------
 
+# All modules except main(). They are compiled twice: for the application with
+# the user's server_config.h and for the unit tests with tests/config/.
+set(SERVER_CORE_SOURCES
+    src/asdu_batch.c
+    src/clock_sync.c
+    src/commands.c
+    src/connection.c
+    src/convert.c
+    src/cp56time.c
+    src/datamodel.c
+    src/iec_server.c
+    src/integrated_totals.c
+    src/interrogation.c
+    src/json_input.c
+    src/monitoring.c
+    src/output.c
+)
+list(TRANSFORM SERVER_CORE_SOURCES PREPEND ${PROJECT_SOURCE_DIR}/)
+set(SERVER_COMPILE_OPTIONS -Wall -Wundef -Werror -pedantic)
+
+# Build the core modules as a static library against the server_config.h in
+# config_dir.
+function(add_server_core name config_dir)
+    add_library(${name} STATIC ${SERVER_CORE_SOURCES})
+    target_include_directories(${name} PUBLIC ${PROJECT_SOURCE_DIR}/src ${config_dir})
+    target_compile_options(${name} PRIVATE ${SERVER_COMPILE_OPTIONS})
+    target_link_libraries(${name} PUBLIC lib60870 cjson Threads::Threads)
+endfunction()
+
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/server_config.h)
     message(FATAL_ERROR
         "server_config.h not found. Copy server_config.h.example to "
         "server_config.h and adjust it to your setup.")
 endif()
 
-add_executable(json-iec104-server json-iec104-server.c convert.c)
-target_compile_options(json-iec104-server PRIVATE -Wall -Wundef -Werror -pedantic)
-target_link_libraries(json-iec104-server PRIVATE lib60870 cjson Threads::Threads)
+add_server_core(server_core ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_executable(json-iec104-server src/json-iec104-server.c)
+target_compile_options(json-iec104-server PRIVATE ${SERVER_COMPILE_OPTIONS})
+target_link_libraries(json-iec104-server PRIVATE server_core)
+
+# --- Unit tests ----------------------------------------------------------------
+
+option(JSON_IEC104_BUILD_TESTS "Build the unit tests" ON)
+
+if(JSON_IEC104_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

@@ -45,6 +45,30 @@ cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_LIB60870=/path/to/lib60870 -DFETCH
 
 To update a dependency, change the `URL` and `URL_HASH` in `CMakeLists.txt`.
 
+## Tests
+The unit tests are built together with the server (disable them with `-DJSON_IEC104_BUILD_TESTS=OFF`). They use their own configuration in `tests/config/server_config.h`, independent of your `server_config.h`. Run them with:
+```
+ctest --test-dir build --output-on-failure
+```
+
+## Source overview
+| File | Purpose |
+| --- | --- |
+| `src/json-iec104-server.c` | `main()`: start the server and read JSON messages from stdin |
+| `src/json_input.c` | Parse one JSON input line |
+| `src/monitoring.c` | Store received values and send changed values spontaneously |
+| `src/datamodel.c` | Thread safe local copy of all monitoring direction values |
+| `src/interrogation.c` | Answer the station interrogation |
+| `src/integrated_totals.c` | Send the integrated totals once per minute |
+| `src/commands.c` | Receive commands (C_SC_NA_1, C_DC_NA_1, C_SE_NA_1) |
+| `src/clock_sync.c` | Receive the clock synchronization command |
+| `src/connection.c` | Accept or deny clients, connection events |
+| `src/iec_server.c` | Create and configure the IEC 60870-5-104 server |
+| `src/asdu_batch.c` | Split many information objects into several ASDUs |
+| `src/cp56time.c` | CP56Time2a time stamps in local time |
+| `src/convert.c` | Convert JSON strings to IEC types and quality descriptors |
+| `src/output.c` | Write JSON lines to stdout |
+
 ## Usage
 There are some example flows in `nodered-flows`.
 
