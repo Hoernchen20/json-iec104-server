@@ -62,6 +62,6 @@ if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/server_config.h)
         "server_config.h and adjust it to your setup.")
 endif()
 
-add_executable(json-iec104-server json-iec104-server.c)
+add_executable(json-iec104-server json-iec104-server.c convert.c)
 target_compile_options(json-iec104-server PRIVATE -Wall -Wundef -Werror -pedantic)
 target_link_libraries(json-iec104-server PRIVATE lib60870 cjson Threads::Threads)
